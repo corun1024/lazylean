@@ -151,7 +151,7 @@ bool derive(const Environment& env, const ConstInfo& c, FixRule& out) {
   std::vector<Level> lvls; for (Name p : c.lparams) lvls.push_back(mk_param(p));
   Expr fconst = mk_const(c.name, g_levels->mk_list(lvls));
   size_t lctx0 = g_lctx.decls.size();
-  struct Pop { size_t m; ~Pop() { g_lctx.decls.resize(m); } } pop{lctx0};
+  struct Pop { size_t m; ~Pop() { g_lctx.truncate(m); } } pop{lctx0};
   Kernel tc(env, c.lparams, Safety::Safe);
   std::vector<Expr> xs;   // x_1 .. x_n (and the eta major for the partial shape)
   Expr ty = c.type;
@@ -258,7 +258,7 @@ bool derive(const Environment& env, const ConstInfo& c, FixRule& out) {
     // (R already has the trailing arguments applied: B is the head part applied to them)
     try { ok = tc.is_def_eq(lhs, Rp); } catch (KernelError& e) { ok = false; if (g_fix_trace) std::cerr << "[fix] " << name_str(c.name) << ": " << e.what() << "\n"; }
     if (!ok && g_fix_trace) std::cerr << "[fix]   lhs " << expr_str(lhs).substr(0, 300) << "\n[fix]   rhs " << expr_str(Rp).substr(0, 300) << "\n";
-    if (!ok) { g_lctx.decls.resize(lctx1); if (g_fix_trace) std::cerr << "[fix] " << name_str(c.name) << ": arm " << name_str(ctor_name) << " not verified\n"; return reject(c, 16); }
+    if (!ok) { g_lctx.truncate(lctx1); if (g_fix_trace) std::cerr << "[fix] " << name_str(c.name) << ": arm " << name_str(ctor_name) << " not verified\n"; return reject(c, 16); }
     // abstract over x_1..x_{k-1}, fields, x_{k+1}..x_n
     std::vector<Expr> binders(xs.begin(), xs.begin() + (k - 1));
     binders.insert(binders.end(), fields.begin(), fields.end());
@@ -272,10 +272,10 @@ bool derive(const Environment& env, const ConstInfo& c, FixRule& out) {
     body = replace_expr(body, [&](Expr e, u32) -> Expr { if (e == major_fv) return ctor_app; return has_fvar(e) ? NIL : e; });
     body = abstract_fvars(body, binders.size(), binders.data());
     body = expand_closures(body);
-    if (has_fvar(body)) { if (g_fix_trace) std::cerr << "[fix] " << name_str(c.name) << ": free variable left in arm " << name_str(ctor_name) << ": " << expr_str(body).substr(0, 600) << "\n"; g_lctx.decls.resize(lctx1); return reject(c, 18); }
+    if (has_fvar(body)) { if (g_fix_trace) std::cerr << "[fix] " << name_str(c.name) << ": free variable left in arm " << name_str(ctor_name) << ": " << expr_str(body).substr(0, 600) << "\n"; g_lctx.truncate(lctx1); return reject(c, 18); }
     out.arms.push_back(FixArm{ctor_name, ctor.nfields, body});
     if (g_fix_trace && atoi(g_fix_trace) >= 2) { std::string t = expr_str(out.arms.back().body); std::cerr << "[fix]   arm " << name_str(ctor_name) << " (" << t.size() << " chars): " << t.substr(0, 1500) << "\n"; }
-    g_lctx.decls.resize(lctx1);
+    g_lctx.truncate(lctx1);
   }
   return true;
 }

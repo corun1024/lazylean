@@ -319,7 +319,7 @@ static int run(const Options& opt) {
       }
       // A failed declaration may have left a lot of capacity behind: give it back, so that the
       // resident-set limit does not keep tripping on the declarations that follow.
-      g_lctx.decls.clear(); g_exprs->trim(); kam_pools_trim(); malloc_trim(0);
+      g_lctx.truncate(0); g_exprs->trim(); kam_pools_trim(); malloc_trim(0);
       // add unchecked so later declarations can proceed
       for (auto c : d.consts) if (!env.contains(c.name)) env.add(c);
     }
@@ -329,7 +329,7 @@ static int run(const Options& opt) {
     fix_before_reclaim();
     g_exprs->reclaim();
     fix_after_reclaim();
-    g_lctx.decls.clear();
+    g_lctx.truncate(0);
     nbe_between_decls();
     // The environment has its own copy of what it needs: the export's is no longer used.
     std::vector<ConstInfo>().swap(d.consts);

@@ -208,7 +208,10 @@ struct LSub { std::vector<Name> ps; std::vector<Level> vs; Env* root; };
 // variables a term uses, at the positions `mask` gives them, looked up by their original index.
 // Caches are keyed by frames, so a term's evaluation is shared by every context that agrees on
 // the variables it mentions.  `pm`/`pr` memoise the last pruning of this environment.
-struct Env { Env* parent; Val* v; LSub* ls; u32 len; u32 frame; u64 mask; u64 pm; Env* pr; };
+// `jump` skips towards the base of a cons list (Myers' random-access stack: an ancestor about as
+// far again as that ancestor's own jump, so a variable a long way up is a logarithmic number of
+// steps away); a root or a frame jumps to itself.
+struct Env { Env* parent; Val* v; LSub* ls; u32 len; u32 frame; u64 mask; u64 pm; Env* pr; Env* jump; };
 
 Val g_stuck_obj;
 Val* const STUCK = &g_stuck_obj;
@@ -256,7 +259,7 @@ struct Engine {
   PMap<LSub*> c_lsub;
   PMap<u8> c_pos, c_neg, c_isprop;
   struct IEnt { Val* ty; u32 scope; };
-  PMap<IEnt> c_infer;
+  PMap<IEnt> c_infer, c_infer_fv;
   std::deque<mpz_class> nats;
   std::deque<LSub> lsubs;
   // persistent (not session) caches
@@ -292,9 +295,9 @@ struct Engine {
     ar.reset(scratch_session ? 0 : g_session_bytes);
     c_head.clear(); c_type.clear(); c_unfold.clear(); c_rule.clear(); c_eval.clear(); c_env.clear();
     c_bvar.clear(); c_app.clear(); c_lit.clear(); c_vtype.clear(); c_lvl.clear(); c_lsub.clear();
-    c_pos.clear(); c_neg.clear(); c_isprop.clear(); c_infer.clear(); c_frame.clear(); c_fvar.clear(); c_closed.clear();
+    c_pos.clear(); c_neg.clear(); c_isprop.clear(); c_infer.clear(); c_frame.clear(); c_fvar.clear(); c_closed.clear(); c_quote.clear(); c_eval_fv.clear(); c_infer_fv.clear(); fv_gen = g_lctx.gen;
     nats.clear(); lsubs.clear();
-    groot = ar.make<Env>();
+    groot = ar.make<Env>(); groot->jump = groot;
     s_sessions++; sess_no++;
     if (trim) malloc_trim(0);   // hand back what earlier declarations freed (the export's copies of constants)
   }
@@ -344,7 +347,7 @@ struct Engine {
     lsubs.emplace_back();
     LSub* s = &lsubs.back();
     s->ps = c.lparams; s->vs = g_levels->list(ls);
-    s->root = ar.make<Env>(); s->root->ls = s;
+    s->root = ar.make<Env>(); s->root->ls = s; s->root->jump = s->root;
     c_lsub.put(HI | pl, ls, s);
     return s;
   }
@@ -377,11 +380,19 @@ struct Engine {
     if (!created) { KC(k_env_hit); return (Env*)*c; }
     Env* e = (Env*)ar.alloc(sizeof(Env));   // every field is written below
     e->parent = p; e->v = v; e->ls = p->ls; e->len = p->len + 1; e->frame = 0; e->mask = 0; e->pm = 0; e->pr = nullptr;
+    Env* j = p->jump;
+    e->jump = (p->len - j->len == j->len - j->jump->len) ? j->jump : p;
     *c = (Val*)e;
     return e;
   }
   Val* lookup(Env* e, u32 i) {
     if (i >= e->len) nfail("loose bound variable");
+    if (i >= 8 && !e->frame) {   // far up a cons list: by jumps, never past the entry wanted
+      const u32 target = e->len - i;
+      while (!e->frame && e->len > target) { Env* j = e->jump; e = j->len >= target ? j : e->parent; }
+      if (!e->frame) return e->v;
+      i = e->len - target;
+    }
     while (!e->frame) {
       if (i == 0) return e->v;
       i--; e = e->parent;
@@ -527,7 +538,7 @@ struct Engine {
         if (j == k) return f;
       }
     }
-    Env* f = ar.make<Env>();
+    Env* f = ar.make<Env>(); f->jump = f;
     Val** sl = (Val**)ar.alloc(k * sizeof(Val*));
     for (u32 j = 0; j < k; j++) sl[j] = vs[j];
     f->v = (Val*)sl; f->ls = env->ls; f->frame = 1; f->mask = m; f->len = 64 - (u32)__builtin_clzll(m);
@@ -665,7 +676,7 @@ struct Engine {
     KC(k_eval);
     bool created; Val** slotp = c_eval.slot((u64)ke, e, created);
     if (!created && *slotp) { KC(k_eval_hit); return *slotp; }
-    return eval_slow(env, e, ke, slotp);
+    return eval_slow(env, e, ke, slotp, &c_eval);
   }
   __attribute__((noinline)) Val* eval_other(Env* env, Expr e) {
     const ExprNode n = node(e);
@@ -677,9 +688,23 @@ struct Engine {
       default: break;
     }
     // (a constant under a level substitution goes through the cache.)  A term with a free
-    // variable is not cached: variable ids are reused once a scope closes.
-    if (n.flags & 1) return eval_slow(env, e, env, nullptr);
+    // variable has a cache of its own, emptied whenever the local context shrinks: variable
+    // ids are reused once a scope closes.
+    if (n.flags & 1) {
+      sync_fv();
+      Env* ke = key_env(env, e);
+      bool created; Val** slotp = c_eval_fv.slot((u64)ke, e, created);
+      if (!created && *slotp) return *slotp;
+      return eval_slow(env, e, ke, slotp, &c_eval_fv);
+    }
     return eval_cached(env, e);
+  }
+  // The caches of terms with free variables hold for the local context they were filled under,
+  // and for any extension of it.
+  PMap<Val*> c_eval_fv;
+  u64 fv_gen = 0;
+  void sync_fv() {
+    if (fv_gen != g_lctx.gen) { c_eval_fv.clear(); c_infer_fv.clear(); fv_gen = g_lctx.gen; }
   }
   // the cache missed: evaluate, and fill the reserved slot
 #ifdef LL_NBE_STATS
@@ -689,14 +714,14 @@ struct Engine {
 #else
 #define ECTX(c) ((void)0)
 #endif
-  __attribute__((noinline)) Val* eval_slow(Env* env, Expr e, Env* ke, Val** slotp) {
+  __attribute__((noinline)) Val* eval_slow(Env* env, Expr e, Env* ke, Val** slotp, PMap<Val*>* tab) {
     const ExprNode n = node(e);
     env = ke;
 #ifdef LL_NBE_STATS
     ectx_miss[ectx]++;
 #endif   // e's variables have the same values there
 
-    size_t gen0 = c_eval.gen;
+    size_t gen0 = tab->gen;
     Guard g(*this);
     Val* r;
     switch (n.kind) {
@@ -727,7 +752,7 @@ struct Engine {
       case EKind::Proj: r = do_proj(eval(env, n.b), n.name, n.a); break;
       default: nfail("unexpected term");
     }
-    if (slotp) { if (c_eval.gen == gen0) *slotp = r; else c_eval.put((u64)ke, e, r); }
+    if (tab->gen == gen0) *slotp = r; else tab->put((u64)ke, e, r);
     return r;
   }
 
@@ -1476,7 +1501,7 @@ struct Engine {
     IEnt* ce = c_infer.find((u64)ke, e);
     KC(k_infer);
     if (ce && (!chk || ce->scope == scope)) { KC(k_infer_hit); return ce->ty; }
-    return infer_slow(chk, env, d, e, ke, true);
+    return infer_slow(chk, env, d, e, ke, &c_infer);
   }
   __attribute__((noinline)) Val* infer_other(bool chk, Env* env, u32 d, Expr e) {
     const ExprNode n = node(e);
@@ -1504,9 +1529,14 @@ struct Engine {
       case EKind::Clos: return infer(chk, env, d, expand_closures(e));
       default: break;
     }
-    return infer_slow(chk, env, d, e, env, false);   // a term with a free variable: not cached
+    // a term with a free variable: cached apart (see sync_fv)
+    sync_fv();
+    Env* ke = key_env(env, e);
+    IEnt* ce = c_infer_fv.find((u64)ke, e);
+    if (ce && (!chk || ce->scope == scope)) return ce->ty;
+    return infer_slow(chk, env, d, e, ke, &c_infer_fv);
   }
-  __attribute__((noinline)) Val* infer_slow(bool chk, Env* env, u32 d, Expr e, Env* ke, bool cache) {
+  __attribute__((noinline)) Val* infer_slow(bool chk, Env* env, u32 d, Expr e, Env* ke, PMap<IEnt>* tab) {
     const ExprNode n = node(e);
     env = ke;
     IEnt* ce;
@@ -1585,10 +1615,8 @@ struct Engine {
       }
       default: nfail("unexpected term");
     }
-    if (cache) {
-      ce = c_infer.find((u64)ke, e);
-      if (!ce || chk) c_infer.put((u64)ke, e, IEnt{r, chk ? scope : 0u});
-    }
+    ce = tab->find((u64)ke, e);
+    if (!ce || chk) tab->put((u64)ke, e, IEnt{r, chk ? scope : 0u});
     return r;
   }
 
@@ -1623,6 +1651,12 @@ struct Engine {
     }
     return true;
   }
+  // Reading back is memoised for the session: values share their parts (an environment's value
+  // is one pointer however often its variable occurs), and a walk that forgot what it had read
+  // would read a shared part once per path to it.  The term of a value with no bound variable
+  // in it is the same at every depth; any other is remembered for the depth it was read at.
+  PMap<Expr> c_quote;
+  u64 quote_key(u32 d, Val* v) { return HI | (closed(v) ? 0 : (u64)d + 1); }
   // The term a value denotes, at binder depth d (a bound variable of level l is index d-1-l).
   Expr quote(u32 d, Val* v) {
     Guard g(*this);
@@ -1631,14 +1665,22 @@ struct Engine {
       case V_NAT: return ll::mk_nat_lit(mpz_class(*v->nat.v));
       case V_STR: { std::string str = g_exprs->str_lits[v->a]; return ll::mk_str_lit(str); }
       case V_LAM: {
+        const u64 qk = quote_key(d, v);
+        if (Expr* c = c_quote.find((u64)v, qk)) return *c;
         Val* dom = lam_dom(v); Expr de = quote(d, dom);
         Expr b = quote(d + 1, apply(v, fresh(d, dom)));
-        return ll::mk_lam(N.anonymous, de, b, BInfo::Default);
+        Expr r = ll::mk_lam(N.anonymous, de, b, BInfo::Default);
+        c_quote.put((u64)v, qk, r);
+        return r;
       }
       case V_PI: {
+        const u64 qk = quote_key(d, v);
+        if (Expr* c = c_quote.find((u64)v, qk)) return *c;
         Val* dom = pi_dom(v); Expr de = quote(d, dom);
         Expr b = quote(d + 1, inst_pi(d + 1, v, fresh(d, dom)));
-        return ll::mk_pi(N.anonymous, de, b, BInfo::Default);
+        Expr r = ll::mk_pi(N.anonymous, de, b, BInfo::Default);
+        c_quote.put((u64)v, qk, r);
+        return r;
       }
       default: break;
     }
@@ -1646,9 +1688,13 @@ struct Engine {
     if (v->hk == H_BVAR) { if (v->a >= d) nfail("readback of a variable out of scope"); h = ll::mk_bvar(d - 1 - v->a); }
     else if (v->hk == H_FVAR) h = ll::mk_fvar(v->a);
     else h = ll::mk_const(v->a, v->n.ls);
+    if (!v->n.sp) return h;
+    const u64 qk = quote_key(d, v);
+    if (Expr* c = c_quote.find((u64)v, qk)) return *c;
     SVec<u64, 16> es; elims(v->n.sp, es);
     for (size_t i = 0; i < es.size(); i++)
       h = is_proj_elim(es[i]) ? ll::mk_proj(proj_name(es[i]), proj_idx(es[i]), h) : ll::mk_app(h, quote(d, (Val*)es[i]));
+    c_quote.put((u64)v, qk, h);
     return h;
   }
   // A closed value taken to weak-head normal form by the lazy machine (nullptr: already one).
@@ -1872,6 +1918,8 @@ void nbe_size_sessions(size_t export_bytes) {
 
 void nbe_between_decls() {
   if (g_engine_nbe && g_engine_nbe->groot && g_engine_nbe->ar.bytes > g_session_bytes) g_engine_nbe->start_session();
+  // terms read back for a declaration are reclaimed with it: none is remembered past it
+  if (g_scratch) g_scratch->c_quote.clear();
 }
 
 void nbe_report() {

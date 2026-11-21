@@ -21,6 +21,8 @@ struct LocalDecl { Name name; Expr type; Expr value; BInfo bi; };
 // Ids are reused once a scope is popped; nothing caches a term that mentions a free variable.
 struct LocalCtx {
   std::vector<LocalDecl> decls;
+  u64 gen = 0;   // counts the times the context shrank (what was cached about its terms is void then)
+  void truncate(size_t m) { if (m < decls.size()) { decls.resize(m); gen++; } }
   Expr push(Name n, Expr type, BInfo bi, Expr value = NIL) {
     decls.push_back(LocalDecl{n, type, value, bi});
     return mk_fvar((u32)decls.size() - 1);
