@@ -667,6 +667,14 @@ void add_inductive_decl(Environment& env, const Decl& d, bool /*trust*/) {
       env.add(c);
     }
     for (size_t k = d.ntypes; k < d.ntypes + d.nctors; k++) env.add(d.consts[k]);
+    // The exported type and rules are what the environment keeps.  One that is the derived
+    // term itself (terms are identified up to binder names) needs nothing more.  Any other is
+    // compared with the derived one up to definitional equality, and that holds between any
+    // two proofs of one proposition whether or not they are well typed: so such a term is
+    // type checked before it is compared -- every recursor's type, then, with the recursors
+    // declared (without their rules: nothing reduces by a rule that is still to be checked),
+    // the rules.
+    std::vector<const ConstInfo*> exported;
     for (const ConstInfo& dc : derived) {
       const ConstInfo* ec = nullptr;
       for (size_t k = d.ntypes + d.nctors; k < d.consts.size(); k++) if (d.consts[k].name == dc.name) ec = &d.consts[k];
@@ -676,23 +684,34 @@ void add_inductive_decl(Environment& env, const Decl& d, bool /*trust*/) {
         fail("recursor '" + name_str(dc.name) + "': parameter/index/motive/minor/K data differs from the derived recursor");
       if (ec->all != dc.all) fail("recursor '" + name_str(dc.name) + "': 'all' differs");
       if (ec->rules.size() != dc.rules.size()) fail("recursor '" + name_str(dc.name) + "': rule count differs");
+      if (has_fvar(ec->type)) fail("recursor '" + name_str(dc.name) + "': its type has free variables");
       Kernel tc(env, dc.lparams, sf);
-      tc.ensure_sort(tc.check_type(dc.type), dc.type);
-      if (!tc.is_def_eq(ec->type, dc.type)) fail("recursor '" + name_str(dc.name) + "': exported type differs from the derived type\n  exported: " + expr_str(ec->type) + "\n  derived:  " + expr_str(dc.type));
+      tc.ensure_sort(tc.check_type(ec->type), ec->type);
+      if (ec->type != dc.type && !tc.is_def_eq(ec->type, dc.type)) fail("recursor '" + name_str(dc.name) + "': exported type differs from the derived type\n  exported: " + expr_str(ec->type) + "\n  derived:  " + expr_str(dc.type));
+      exported.push_back(ec);
+    }
+    auto with_major = [](ConstInfo c) {
+      // the major premise's inductive
+      Expr t = c.type; u32 idx = 0;
+      while (is_pi(t)) { if (idx == c.rec_major_idx()) { Expr I = get_app_fn(binding_dom(t)); if (is_const(I)) c.major_induct = const_name(I); } t = binding_body(t); idx++; }
+      return c;
+    };
+    for (const ConstInfo* ec : exported) { ConstInfo c = with_major(*ec); c.rules.clear(); env.add(c); }
+    for (size_t i = 0; i < derived.size(); i++) {
+      const ConstInfo& dc = derived[i]; const ConstInfo* ec = exported[i];
+      Kernel tc(env, dc.lparams, sf);
       for (size_t r = 0; r < dc.rules.size(); r++) {
         if (ec->rules[r].ctor != dc.rules[r].ctor || ec->rules[r].nfields != dc.rules[r].nfields)
           fail("recursor '" + name_str(dc.name) + "': rule " + std::to_string(r) + " constructor/field data differs");
+        if (ec->rules[r].rhs == dc.rules[r].rhs) continue;
+        if (has_fvar(ec->rules[r].rhs)) fail("recursor '" + name_str(dc.name) + "': a rule has free variables");
+        tc.check_type(ec->rules[r].rhs);
         if (!tc.is_def_eq(ec->rules[r].rhs, dc.rules[r].rhs))
           fail("recursor '" + name_str(dc.name) + "': rule for '" + name_str(dc.rules[r].ctor) + "' differs from the derived rule");
       }
     }
-    for (size_t k = d.ntypes + d.nctors; k < d.consts.size(); k++) {
-      ConstInfo c = d.consts[k];
-      // the major premise's inductive
-      Expr t = c.type; u32 idx = 0;
-      while (is_pi(t)) { if (idx == c.rec_major_idx()) { Expr I = get_app_fn(binding_dom(t)); if (is_const(I)) c.major_induct = const_name(I); } t = binding_body(t); idx++; }
-      env.add(c);
-    }
+    // (the scratch session, which saw the recursors without rules, ends with this declaration)
+    for (const ConstInfo* ec : exported) const_cast<ConstInfo&>(env.get(ec->name)).rules = ec->rules;
   } catch (...) { env.rollback(mark); throw; }
 }
 
