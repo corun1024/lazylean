@@ -1,0 +1,62 @@
+# Corrections to the intended verdicts of generated tests (see Suite/Gen.lean, suggest_overrides.py).
+# One test per line:  File/test_name  good|bad|either|drop   # reason
+#
+# Each entry records a case where Lean's kernel (the arena's `official` checker, and Lean 4.36's
+# leanchecker) does not give the verdict the generator's rule of thumb assumed.
+
+# --- Forged: changing the sort of these types still leaves a block Lean derives the very same
+# --- recursor for (no constructors, or fields that are all proofs, or `Sort (max 1 u)` to `Sort u`).
+Forged/Empty_ind_type_sort_changed good
+Forged/PAnd_ind_type_sort_changed good
+Forged/PFalse_ind_type_sort_changed good
+Forged/Poly_ind_type_sort_changed good
+
+# --- Forged: Lean reads the parameter count, universe parameters, `all` and safety of a mutual
+# --- block from its first type only; what the second type (`Forest`) says is not consulted.
+# --- (`Tree_Tree_ind_isUnsafe`: the flag of the first type is taken for the block, and an unsafe
+# --- block is accepted.)
+Forged/Tree_Forest_ind_all_foreign_first good
+Forged/Tree_Forest_ind_all_foreign_last good
+Forged/Tree_Forest_ind_all_reversed good
+Forged/Tree_Forest_ind_isUnsafe good
+Forged/Tree_Forest_ind_lparams_extra good
+Forged/Tree_Forest_ind_numParams_minus good
+Forged/Tree_Forest_ind_numParams_plus good
+Forged/Tree_Forest_ind_params_to_indices good
+Forged/Tree_Tree_ind_isUnsafe good
+
+# --- Levels: pairs that are equal for every assignment and that `Lean.Level.isEquiv` identifies,
+# --- but that the kernel's normalisation does not (`max u 1` against `imax u 1`, and the like:
+# --- the arena's corner-cases/imax-right-successor).  A checker may answer either way.
+Levels/binder_IMpuS0epve__IIpuS0epve either
+Levels/binder_ISS0IpuS0ee__MSS0pue either
+Levels/binder_IpuSIpupvee__MpuSIpupvee either
+Levels/binder_MS0pue__IpuS0e either
+Levels/binder_MS0pve__IpvS0e either
+Levels/binder_MSpupve__IpvSpue either
+Levels/binder_MpuS0e__IpuS0e either
+Levels/binder_MpvS0e__IpvS0e either
+Levels/const_IpuSIpupvee__MpuSIpupvee either
+Levels/const_MpuS0e__IpuS0e either
+Levels/sort_IMpuS0epve__IIpuS0epve either
+Levels/sort_ISS0IpuS0ee__MSS0pue either
+Levels/sort_ISpuSpve__MSpuSpve either
+Levels/sort_ISpuSpve__SMpupve either
+Levels/sort_IpuSIpupvee__MpuSIpupvee either
+Levels/sort_IpuSpve__MpuSpve either
+Levels/sort_MS0pue__IpuS0e either
+Levels/sort_MS0pve__IpvS0e either
+Levels/sort_MSpupve__IpvSpue either
+Levels/sort_MpuS0e__IpuS0e either
+Levels/sort_MpvS0e__IpvS0e either
+Levels/sortrev_ISS0IpuS0ee__MSS0pue either
+Levels/sortrev_ISpuSpve__MSpuSpve either
+Levels/sortrev_IpuSIpupvee__MpuSIpupvee either
+Levels/sortrev_MS0pve__IpvS0e either
+Levels/sortrev_MpuS0e__IpuS0e either
+Levels/unfold_IMpuS0epve__IIpuS0epve either
+Levels/unfold_ISpuSpve__SMpupve either
+Levels/unfold_IpuSpve__MpuSpve either
+Levels/unfold_MS0pue__IpuS0e either
+Levels/unfold_MSpupve__IpvSpue either
+Levels/unfold_MpvS0e__IpvS0e either

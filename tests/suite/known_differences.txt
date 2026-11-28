@@ -1,0 +1,93 @@
+# Tests on which lazylean's verdict differs from that of Lean's replay (`leanchecker --from-export`)
+# for a reason that lies in how the replay works rather than in the type theory.  run.py does not
+# count them.  Anything not listed here is a real disagreement.
+
+# --- Lean's replay does not look at a constant flagged unsafe (or partial) at all, so a block in which a
+# constructor or a recursor carries the flag while its type does not is accepted by it.  lazylean
+# requires the flag to agree across a block and rejects.
+Forged/Enum_ctor0_isUnsafe
+Forged/Enum_ctor2_isUnsafe
+Forged/L_ctor0_isUnsafe
+Forged/L_ctor1_isUnsafe
+Forged/N_ctor0_isUnsafe
+Forged/N_ctor1_isUnsafe
+Forged/PAcc_ctor0_isUnsafe
+Forged/PAnd_ctor0_isUnsafe
+Forged/PEq_ctor0_isUnsafe
+Forged/PEx_ctor0_isUnsafe
+Forged/PNest_ctor0_isUnsafe
+Forged/PNest_ctor1_isUnsafe
+Forged/PTrue_ctor0_isUnsafe
+Forged/PTwo_ctor0_isUnsafe
+Forged/PTwo_ctor1_isUnsafe
+Forged/Poly_ctor0_isUnsafe
+Forged/Rose_ctor0_isUnsafe
+Forged/Str_ctor0_isUnsafe
+Forged/Tree_Forest_ctor0_isUnsafe
+Forged/Tree_Forest_ctor1_isUnsafe
+Forged/Tree_Forest_ind_isUnsafe
+Forged/Tree_Tree_ctor0_isUnsafe
+Forged/Tree_Tree_ind_isUnsafe
+Forged/Unit_ctor0_isUnsafe
+Forged/Vec_ctor0_isUnsafe
+Forged/Vec_ctor1_isUnsafe
+Forged/W_ctor0_isUnsafe
+RecRules/Empty_rec_is_unsafe
+RecRules/Enum_rec_is_unsafe
+RecRules/Forest_rec_is_unsafe
+RecRules/L_rec_is_unsafe
+RecRules/N_rec_is_unsafe
+RecRules/PAcc_rec_is_unsafe
+RecRules/PAnd_rec_is_unsafe
+RecRules/PEq_rec_is_unsafe
+RecRules/PEx_rec_is_unsafe
+RecRules/PFalse_rec_is_unsafe
+RecRules/PNest_rec_1_is_unsafe
+RecRules/PNest_rec_is_unsafe
+RecRules/PTrue_rec_is_unsafe
+RecRules/PTwo_rec_is_unsafe
+RecRules/Poly_rec_is_unsafe
+RecRules/Rose_rec_1_is_unsafe
+RecRules/Rose_rec_is_unsafe
+RecRules/Str_rec_is_unsafe
+RecRules/Tree_rec_is_unsafe
+RecRules/Unit_rec_is_unsafe
+RecRules/Vec_rec_is_unsafe
+RecRules/W_rec_is_unsafe
+
+# --- Lean's replay builds a mutual block from the metadata of the type it reaches first (parameter
+# count, universe parameters, `all`) and never compares the other types' metadata.  lazylean checks
+# every type of the block and rejects these.
+Forged/Tree_Forest_ind_all_foreign_first
+Forged/Tree_Forest_ind_all_foreign_last
+Forged/Tree_Forest_ind_all_reversed
+Forged/Tree_Forest_ind_lparams_extra
+Forged/Tree_Forest_ind_numParams_minus
+Forged/Tree_Forest_ind_numParams_plus
+Forged/Tree_Forest_ind_params_to_indices
+
+# --- Lean's replay checks a declaration once the constants its term mentions are in place.  A string
+# literal mentions none, so the kernel may meet it before `String.ofList` (which it needs to
+# expand the literal) has been replayed, and then rejects.  lazylean checks in file order, where
+# `String.ofList` is already declared, and accepts.  (Several of these are 'good' tests that Lean's
+# replay rejects for this reason.)
+Proj/red_string
+StrLit/append
+StrLit/fake_ofNat_b_is_a
+StrLit/fake_ofNat_bytes
+StrLit/lit_eq_lit_decide
+StrLit/lit_ne_lit_decide
+StrLit/no_ofList_proj_empty
+StrLit/no_ofList_rec
+StrLit/ofList_proj_empty
+StrLit/utf8_size
+
+# (the same replay-order effect on tests that were meant to be accepted, and that lazylean accepts)
+Proj/red_string
+StrLit/fake_ofNat_lit_eq_lit
+StrLit/lit_eq_lit_decide
+StrLit/lit_ne_lit_decide
+StrLit/ofList_proj_empty
+
+# --- A test whose source no longer elaborates (its export contains sorryAx): to be rewritten.
+Reduction/061_k_not_for_two

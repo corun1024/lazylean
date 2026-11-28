@@ -1,0 +1,13 @@
+name = "suite"
+defaultTargets = ["Suite"]
+
+[[lean_lib]]
+name = "Suite"
+roots = []
+globs = ["Suite.+"]
+
+# The test files are not built with `lake build`: `gen.sh` runs each with `lake env lean`,
+# so that a cached build can never skip writing the exports.
+[[lean_lib]]
+name = "Tests"
+roots = []
