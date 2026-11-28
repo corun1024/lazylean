@@ -14,10 +14,10 @@ machine's result. The checks on inductive types, quotients and fixpoint rules as
 checker for types, weak-head normal forms and definitional equality.
 
 On the Lean Kernel Arena's ranking measure, the instructions executed to check all of Mathlib,
-lazylean 0.5.1 needs 0.48 × 10¹² instructions for 654 504 declarations, on one core, in about
-four and a half minutes, and at most 4.7 GB of memory: a third fewer instructions than the fastest
-checker of the 2026-09 round, less memory than any of them, and ten times fewer instructions
-than lazylean 0.3.0. On the Four Colour Theorem's 201 672-declaration dependency closure the
+lazylean 0.6.0 needs 0.43 × 10¹² instructions for the 721 845 declarations of the arena's
+current Mathlib export (Lean 4.36), on one core, in a little over three minutes, and 6.7 GB of
+memory: a fifth fewer than 0.5.1 on the same export, and third among the checkers of the live
+arena of 2026-11-28, behind nano-lean (0.38 × 10¹²) and ahead of gruszka (0.46 × 10¹²). On the Four Colour Theorem's 201 672-declaration dependency closure the
 lazy machine needs 3.9 core-hours where Lean's kernel needs 7.5, and where Lean's kernel dies at
 178 GB on a raw port of Gonthier's reducibility check, it finishes in 21 GB.
 
@@ -95,7 +95,7 @@ deep terms under it. A con-leche proof 73 binders deep had re-inferred the same 
 thousand times each, in 31 million conversion steps; it now takes 200 thousand.
 
 **Sessions.** Values live in a bump arena, and the arena and every cache last for a *session*
-of values -- 128 MB for Mathlib, less for smaller exports, thousands of declarations -- rather
+of values -- 512 MB, thousands of declarations -- rather
 than for one declaration. The environment only grows and a value means the same thing wherever it is used, so
 a constant's type, an instance's unfolding or a conversion already decided is paid for once per
 session. The caches are open-addressing tables whose memory is mapped once, 2 MB-aligned and
@@ -109,9 +109,25 @@ universe instantiation from its type alone, say which argument positions hold pr
 not be compared once the arguments before them agree) and whether an application is a proof at
 all (then proof irrelevance needs no type inference).
 
+**Projections as projections.** A structure's projection function is a definition whose value
+is `fun params self => self.i`, and Mathlib's terms are full of them: every `a + b`, every step
+through a class hierarchy. When such a function meets its structure argument during evaluation
+the application *is* the projection `self.i`, so the delta and beta step are taken there, once,
+rather than by every conversion that meets the folded form. `Prod.fst p` and `p.1` are then one
+value, and so are two paths through the classes that pick the same fields; a third of all the
+unfoldings conversion used to do on Mathlib were of projection functions.
+
+**A type against a term.** Checking an application compares the type of each argument with the
+domain the function expects. The domain is a term under the telescope's environment, and
+evaluating it only to find it identical to the argument's type is the common case; so the
+argument's type (a value) is first matched against the domain *as a term*: an application of a
+constant is the neutral with that head and those arguments, down to variables whose values are
+the same pointers. A match is definitional equality by congruence; anything else falls back to
+evaluating the domain and running the conversion proper. Nine checks in ten end in the match.
+
 **Two sessions, one checker.** Ordinary declarations are checked in the main session, whose
 values and caches are shared by the declarations that follow it, until the session's memory is
-used up (about fifty declarations at a time on Mathlib). A declaration that takes more than a
+used up. A declaration that takes more than a
 million evaluation steps there, or allocates more than 64 MB of values, is one that computes: it
 is checked again, by the same checker, in a scratch session that is emptied afterwards, with the
 lazy machine reducing every closed term the checker would otherwise unfold step by step. The
@@ -316,6 +332,37 @@ for Mathlib that is under a second. `--shard` was exposed to the same gap and ge
 check.
 
 ## Performance
+
+### Version 0.6: the arena's current exports
+
+The arena moved to Lean 4.36 and its Mathlib export grew to 721 845 declarations (6.3 GB).
+Billions of instructions (`perf stat -e instructions`, user and kernel, one process) on a
+30-core AMD EPYC 7B13 VM, every declaration accepted; the other columns are the live arena's own
+figures of 2026-11-28, measured on its hardware:
+
+| corpus | declarations | lazylean 0.5.1 | lazylean 0.6.0 | nano-lean 0.4.4 | gruszka 0.2.5 | mathgraph | Lean's kernel |
+|---|---|---|---|---|---|---|---|
+| Init | 58 547 | 28.6 | **20.6** | 23.2 | 24.9 | 28.3 | 401.5 |
+| Std | 101 146 | | **35.5** | 38.0 | 40.3 | 48.0 | 665.6 |
+| cedar | 146 058 | | **56.6** | 58.9 | 62.4 | 71.3 | 883.0 |
+| con-leche | 36 747 | 99.7 | 67.5 | 57.1 | **54.5** | 68.6 | 1 296.9 |
+| reachability | 4 413 | | 15.1 | **11.2** | **11.2** | 26.0 | 141.3 |
+| navier-stokes-euler | 126 468 | | 120.4 | **98.3** | 131.8 | 241.0 | 4 031.5 |
+| CSLib | 401 985 | 197.7 | 155.1 | **134.8** | 165.2 | 190.7 | 3 396.5 |
+| Mathlib | 721 845 | 534.4 | 432.3 | **377.8** | 463.8 | 524.5 | 12 095.3 |
+
+Peak memory on Mathlib is 6.7 GB (5.7 GB in 0.5.1: the sessions are four times longer).
+
+Where the fifth went, on CSLib: projection functions applied as projections (−10%); sessions of
+512 MB instead of 128 MB (−5%); theorem and definition lines parsed directly instead of through
+the JSON reader, and BMI instructions (−4%); and a number of smaller things -- one hash probe
+where the inference and conversion caches made two or three, table growth out of the hot paths,
+a constant term's value found through its node, a one-sided reduction taken straight to
+weak-head normal form, small applications evaluated without consulting the cache (−1 to −2%
+each).  What was tried and measured as no better, and is not in: profile-guided optimisation
+(GCC's made the count worse), arrays for all environments, unevaluated result types compared as
+terms, unfolding abbreviations or instances eagerly, and handing computations to the lazy
+machine sooner.
 
 ### Version 0.4: instructions, the arena's measure, and memory
 
@@ -535,6 +582,25 @@ without a remaining disagreement, after fixing the ones it found: a segfault on 
 variables, over-strict checks on derived inductive metadata, an accepted block with
 inconsistent `isUnsafe` flags, and quotient types.
 
+**A generated suite** (`tests/suite`, 0.6.0). Every test of the arena that some checker got
+wrong, crashed on or timed out on was read, and each class of mistake turned into a family of
+generated cases: universe levels, the Nat and String literal extensions on literals,
+constructors and open terms, projections, recursors altered in every field over a range of
+inductive shapes, inductive blocks whose exported metadata lies, eta and proof irrelevance.
+6 357 exports, each checked by lazylean and by Lean's own kernel, whose verdict on the export is
+the ground truth. It found, and 0.6.0 fixes: exported recursors accepted when they were only
+convertible to the derived ones (Lean compares them term for term; so does lazylean now, deriving
+them as Lean writes them, type annotations such as `outParam` stripped from binder types); a
+recursor without the universe parameter it eliminates into; numbers too large for their field
+read modulo 2³²; an inductive declaration with nothing in it crashing the loader; and Nat
+operations whose operands only become numerals after reduction under a binder. On 68 tests
+lazylean differs from Lean's *replay* on purpose (`known_differences.txt`: constants flagged
+unsafe, which the replay skips; metadata of the later types of a mutual block, which it does not
+read; a declaration it reaches before `String.ofList`). All 277 tests of the arena itself were
+run from a checkout: 275 give the expected verdict, and two corner cases the arena scores either
+way (`eta-struct-major-no-whnf` and its `and` variant) do not terminate, as they do not in
+Lean's kernel.
+
 **The single kernel** of 0.5.0 was held to all of the above before it replaced the two-engine
 design: the arena suite, every corpus with zero failures, the Four Colour ladder, and 4 000
 further mutations of `Init.Prelude` with no disagreement with the official checker. The
@@ -549,7 +615,7 @@ it derives, as Lean's does, and checks that each constructor names its own induc
 sound by construction or checked by the kernel. Fusion is built only from β/δ/ι/projection
 reductions. Every fixpoint rule is verified with `is_def_eq` on fresh variables before it is
 used, and a rule that fails the check is simply not installed. The recursors derived for every
-inductive block are compared with the ones in the export.
+inductive block must be the ones in the export, term for term.
 
 ## Building and running
 
@@ -592,7 +658,8 @@ project. `Nat` literals beyond a few thousand bits make its decimal printer quad
 
 Reproducing the numbers: the arena fork runs the arena suite (`uv run lka.py run lazylean`),
 `scripts/` holds the remote recipes used for Mathlib, Std and Lean's test suite on a rented
-machine, and `tests/fuzz_diff.py` needs an arena checkout for the official checker it uses as
+machine, and `tests/suite/run_all.sh` generates and runs the correctness suite (see its README), and
+`tests/fuzz_diff.py` needs an arena checkout for the official checker it uses as
 its oracle.
 
 ## Limitations
