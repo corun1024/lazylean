@@ -25,8 +25,10 @@ struct Loader {
   std::vector<Name> nms(const JVal& v) { std::vector<Name> r; for (auto& x : v.arr) r.push_back(nm(x)); return r; }
   std::vector<Level> lvls(const JVal& v) { std::vector<Level> r; for (auto& x : v.arr) r.push_back(lvl(x)); return r; }
 
+  static u32 n32(u64 v) { if (__builtin_expect(v > 0xFFFFFFFFull, 0)) fail("number out of range"); return (u32)v; }
   static void set_at(std::vector<u32>& vec, u64 idx, u32 val) {
     if (idx != vec.size()) {
+      if (idx > vec.size() + ((u64)1 << 26)) fail("index out of range");   // (an export numbers its items densely)
       if (idx > vec.size()) vec.resize(idx + 1, NIL);
       if (idx < vec.size() && vec[idx] != NIL && vec[idx] != val && idx < vec.size()) {
         // duplicate index with different value: export files are expected to be dense/unique
@@ -63,7 +65,7 @@ struct Loader {
       if ((size_t)(e - p) < n || memcmp(p, s, n) != 0) return false;
       p += n; return true;
     }
-    bool num(u64& v) {
+    __attribute__((always_inline)) bool num(u64& v) {
       // Eight bytes at a time: find the run of digits with byte masks and convert it with three
       // multiplications (numbers of up to 7 digits, nearly every index in an export).
       if (e - p >= 8) {
@@ -78,13 +80,20 @@ struct Loader {
         w = ((w & 0x0000FFFF0000FFFFull) * 42949672960001ull) >> 32;
         p += k;
         if (k < 8) { v = w; return true; }
-        while (p < e && *p >= '0' && *p <= '9') { w = w * 10 + (u64)(*p - '0'); p++; }
-        v = w; return true;
+        return num_long(w, v);
       }
       if (p >= e || *p < '0' || *p > '9') return false;
-      u64 x = 0;
+      u64 x = 0;   // (fewer than eight bytes are left: no overflow)
       while (p < e && *p >= '0' && *p <= '9') { x = x * 10 + (u64)(*p - '0'); p++; }
       v = x; return true;
+    }
+    // eight digits read, maybe more to come; a number long enough to overflow is declined (the
+    // JSON reader then reports it)
+    __attribute__((noinline)) bool num_long(u64 w, u64& v) {
+      const char* s0 = p;
+      while (p < e && *p >= '0' && *p <= '9') { w = w * 10 + (u64)(*p - '0'); p++; }
+      if (p - s0 > 10) return false;
+      v = w; return true;
     }
     // the line ends here: advance past its terminator
     bool at_end() {
@@ -111,7 +120,7 @@ struct Loader {
 
   // Parse one line starting at b (the buffer ends at e).  Returns the start of the next line,
   // or nullptr if the line is not one of the shapes recognised here.
-  const char* fast(const char* b, const char* e) {
+  __attribute__((noinline)) const char* fast(const char* b, const char* e) {
     Cur c{b, e};
     u64 n, a, f, t, bd, nm_;
     BInfo bi;
@@ -162,7 +171,7 @@ struct Loader {
     }
     if (c.lit("{\"bvar\":")) {
       if (c.num(a) && c.lit(",\"ie\":") && c.num(n) && c.lit("}") && c.at_end()) {
-        put_expr(n, mk_bvar((u32)a)); return c.p;
+        put_expr(n, mk_bvar(n32(a))); return c.p;
       }
       return nullptr;
     }
@@ -186,7 +195,44 @@ struct Loader {
       }
       return nullptr;
     }
+    // theorems and definitions (the declaration lines of nearly every declaration)
+    const bool thm = c.lit("{\"thm\":{\"all\":[");
+    if (thm || c.lit("{\"def\":{\"all\":[")) {
+      ConstInfo ci; ci.kind = thm ? CKind::Thm : CKind::Def;
+      if (!name_list(c, ci.all)) return nullptr;
+      if (!thm) {
+        if (c.lit(",\"hints\":\"abbrev\"")) ci.hint = HintKind::Abbrev;
+        else if (c.lit(",\"hints\":\"opaque\"")) ci.hint = HintKind::Opaque;
+        else if (c.lit(",\"hints\":{\"regular\":")) { if (!c.num(a) || !c.lit("}")) return nullptr; ci.hint = HintKind::Regular; ci.height = n32(a); }
+        else return nullptr;
+      }
+      if (!c.lit(",\"levelParams\":[") || !name_list(c, ci.lparams) || !c.lit(",\"name\":") || !c.num(nm_)) return nullptr;
+      if (!thm) {
+        if (c.lit(",\"safety\":\"safe\"")) ci.safety = Safety::Safe;
+        else if (c.lit(",\"safety\":\"unsafe\"")) { ci.safety = Safety::Unsafe; ci.is_unsafe = true; }
+        else if (c.lit(",\"safety\":\"partial\"")) ci.safety = Safety::Partial;
+        else return nullptr;
+      }
+      if (!c.lit(",\"type\":") || !c.num(t) || !c.lit(",\"value\":") || !c.num(f) || !c.lit("}}") || !c.at_end()) return nullptr;
+      ci.name = nmi(nm_); ci.type = exi(t); ci.value = exi(f);
+      out.decls.emplace_back();
+      Decl& d = out.decls.back();
+      d.kind = thm ? Decl::Thm : Decl::Def; d.line = line;
+      d.consts.push_back(std::move(ci));
+      return c.p;
+    }
     return nullptr;
+  }
+  // a list of name indices up to and including its closing bracket (the opening one is consumed)
+  bool name_list(Cur& c, std::vector<Name>& out_) {
+    if (c.lit("]")) return true;
+    u64 a;
+    while (true) {
+      if (!c.num(a)) return false;
+      out_.push_back(nmi(a));
+      if (c.lit(",")) continue;
+      return c.lit("]");
+    }
   }
   std::vector<Level> lv_scratch;
 
@@ -212,14 +258,14 @@ struct Loader {
     if (const JVal* v = o.get("ie")) {
       u64 idx = v->num();
       Expr e;
-      if (const JVal* s = o.get("bvar")) e = mk_bvar((u32)s->num());
+      if (const JVal* s = o.get("bvar")) e = mk_bvar(n32(s->num()));
       else if (const JVal* s = o.get("sort")) e = mk_sort(lvl(*s));
       else if (const JVal* s = o.get("const")) e = mk_const(nm(s->at("name")), g_levels->mk_list(lvls(s->at("us"))));
       else if (const JVal* s = o.get("app")) e = mk_app(ex_(s->at("fn")), ex_(s->at("arg")));
       else if (const JVal* s = o.get("lam")) e = mk_lam(nm(s->at("name")), ex_(s->at("type")), ex_(s->at("body")), binfo(s->at("binderInfo")));
       else if (const JVal* s = o.get("forallE")) e = mk_pi(nm(s->at("name")), ex_(s->at("type")), ex_(s->at("body")), binfo(s->at("binderInfo")));
       else if (const JVal* s = o.get("letE")) e = mk_let(nm(s->at("name")), ex_(s->at("type")), ex_(s->at("value")), ex_(s->at("body")));
-      else if (const JVal* s = o.get("proj")) e = mk_proj(nm(s->at("typeName")), (u32)s->at("idx").num(), ex_(s->at("struct")));
+      else if (const JVal* s = o.get("proj")) e = mk_proj(nm(s->at("typeName")), n32(s->at("idx").num()), ex_(s->at("struct")));
       else if (const JVal* s = o.get("natVal")) e = mk_nat_lit(mpz_class(s->s, 0));   // base 0: decimal, or 0x-prefixed hex
       else if (const JVal* s = o.get("strVal")) e = mk_str_lit(s->s);
       else if (const JVal* s = o.get("mdata")) e = ex_(s->at("expr"));
@@ -236,7 +282,7 @@ struct Loader {
       c.value = ex_(s->at("value"));
       const JVal& h = s->at("hints");
       if (h.t == JVal::Str) c.hint = h.s == "opaque" ? HintKind::Opaque : HintKind::Abbrev;
-      else { c.hint = HintKind::Regular; c.height = (u32)h.at("regular").num(); }
+      else { c.hint = HintKind::Regular; c.height = n32(h.at("regular").num()); }
       const std::string& sf = s->at("safety").s;
       c.safety = sf == "unsafe" ? Safety::Unsafe : sf == "partial" ? Safety::Partial : Safety::Safe;
       c.is_unsafe = c.safety == Safety::Unsafe;
@@ -257,26 +303,28 @@ struct Loader {
       d.kind = Decl::Inductive;
       for (auto& t : s->at("types").arr) {
         ConstInfo c; c.kind = CKind::Induct; const_common(c, t);
-        c.nparams = (u32)t.at("numParams").num(); c.nindices = (u32)t.at("numIndices").num();
-        c.all = nms(t.at("all")); c.ctors = nms(t.at("ctors")); c.nnested = (u32)t.at("numNested").num();
+        c.nparams = n32(t.at("numParams").num()); c.nindices = n32(t.at("numIndices").num());
+        c.all = nms(t.at("all")); c.ctors = nms(t.at("ctors")); c.nnested = n32(t.at("numNested").num());
         c.is_rec = t.at("isRec").b; c.is_reflexive = t.at("isReflexive").b; c.is_unsafe = t.at("isUnsafe").b;
         d.consts.push_back(c); d.ntypes++;
         d.nparams = c.nparams;
       }
       for (auto& t : s->at("ctors").arr) {
         ConstInfo c; c.kind = CKind::Ctor; const_common(c, t);
-        c.induct = nm(t.at("induct")); c.cidx = (u32)t.at("cidx").num();
-        c.nparams = (u32)t.at("numParams").num(); c.nfields = (u32)t.at("numFields").num();
+        c.induct = nm(t.at("induct")); c.cidx = n32(t.at("cidx").num());
+        c.nparams = n32(t.at("numParams").num()); c.nfields = n32(t.at("numFields").num());
         c.is_unsafe = t.at("isUnsafe").b; d.consts.push_back(c); d.nctors++;
       }
       for (auto& t : s->at("recs").arr) {
         ConstInfo c; c.kind = CKind::Rec; const_common(c, t);
-        c.all = nms(t.at("all")); c.nparams = (u32)t.at("numParams").num(); c.nindices = (u32)t.at("numIndices").num();
-        c.nmotives = (u32)t.at("numMotives").num(); c.nminors = (u32)t.at("numMinors").num();
+        c.all = nms(t.at("all")); c.nparams = n32(t.at("numParams").num()); c.nindices = n32(t.at("numIndices").num());
+        c.nmotives = n32(t.at("numMotives").num()); c.nminors = n32(t.at("numMinors").num());
         c.k = t.at("k").b; c.is_unsafe = t.at("isUnsafe").b;
-        for (auto& r : t.at("rules").arr) c.rules.push_back(RecRule{nm(r.at("ctor")), (u32)r.at("nfields").num(), ex_(r.at("rhs"))});
+        for (auto& r : t.at("rules").arr) c.rules.push_back(RecRule{nm(r.at("ctor")), n32(r.at("nfields").num()), ex_(r.at("rhs"))});
         d.consts.push_back(c); d.nrecs++;
       }
+      if (d.consts.empty()) return;   // nothing declared
+      if (d.ntypes == 0) fail("inductive declaration with constructors or recursors but no type");
     } else {
       fail("unknown line kind");
     }

@@ -5,7 +5,7 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 if(NOT CMAKE_BUILD_TYPE)
   set(CMAKE_BUILD_TYPE Release)
 endif()
-set(CMAKE_CXX_FLAGS_RELEASE "-O2 -g -mpopcnt -fno-stack-protector -fcf-protection=none")
+set(CMAKE_CXX_FLAGS_RELEASE "-O2 -g -mpopcnt -mbmi -mbmi2 -mlzcnt -fno-stack-protector -fcf-protection=none")
 set(CMAKE_CXX_FLAGS_DEBUG "-O0 -g -fsanitize=address,undefined")
 add_executable(lazylean
   src/name.cpp src/level.cpp src/expr.cpp src/loader.cpp src/kernel.cpp src/inductive.cpp src/kam.cpp src/fuse.cpp src/fix.cpp src/nbe.cpp src/main.cpp)

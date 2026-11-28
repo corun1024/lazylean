@@ -510,7 +510,7 @@ struct MachineRun {
     else if (f == N.Nat_land) r = a & b;
     else if (f == N.Nat_lor) r = a | b;
     else if (f == N.Nat_xor) r = a ^ b;
-    else if (f == N.Nat_shiftLeft) { if (!b.fits_ulong_p()) fail("Nat.shiftLeft: shift too large"); mpz_mul_2exp(r.get_mpz_t(), a.get_mpz_t(), b.get_ui()); }
+    else if (f == N.Nat_shiftLeft) { if (a == 0) r = 0; else if (!b.fits_ulong_p() || b > (1u << 30)) return false; else mpz_mul_2exp(r.get_mpz_t(), a.get_mpz_t(), b.get_ui()); }
     else if (f == N.Nat_shiftRight) { if (!b.fits_ulong_p()) r = 0; else mpz_fdiv_q_2exp(r.get_mpz_t(), a.get_mpz_t(), b.get_ui()); }
     u64 t1 = rdtsc_(); g_nat_cycles += t1 - t0;
     h = mk_nat_lit(std::move(r)); env = Ref<Env>(); M.steps++;

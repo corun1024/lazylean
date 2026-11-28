@@ -84,7 +84,7 @@ struct Arena {
     if (__builtin_expect(cur + n > end, 0)) return slow(n);
     void* p = (void*)cur; cur += n; return p;
   }
-  void* slow(size_t n) {
+  __attribute__((noinline, cold)) void* slow(size_t n) {
     if (n > BLOCK / 8) { void* p = malloc(n); big.push_back(p); bytes += n; return p; }
     char* b;
     if (idx < blocks.size()) b = blocks[idx++];
@@ -102,7 +102,14 @@ struct Arena {
   template <class T> T* make() { return new (alloc(sizeof(T))) T(); }
 };
 
-// Open-addressing map keyed by a pair of u64 (first component never 0).
+#ifdef LL_NBE_STATS
+u64 pm_ops = 0, pm_probes = 0;
+#define PMP() (pm_probes++)
+#define PMO() (pm_ops++)
+#else
+#define PMP() ((void)0)
+#define PMO() ((void)0)
+#endif
 // Open-addressing map keyed by a pair of u64 (first component never 0).
 template <class V> struct PMap {
   // Open addressing with linear probing.  The slot is the top bits of one multiplication (the
@@ -121,15 +128,15 @@ template <class V> struct PMap {
   ~PMap() { free_tab(t, t ? mask + 1 : 0); }
   V* find(u64 a, u64 b) {
     if (!n) return nullptr;
-    size_t i = hs(a, b);
+    size_t i = hs(a, b); PMO();
     while (true) {
-      S& s = t[i];
+      S& s = t[i]; PMP();
       if (s.a == a && s.b == b) return &s.v;
       if (s.a == 0) return nullptr;
       i = (i + 1) & mask;
     }
   }
-  void grow() {
+  __attribute__((noinline, cold)) void grow() {
     size_t oc = t ? mask + 1 : 0, nc = oc ? oc * 2 : 256;
     S* old = t; t = alloc_tab(nc); set_cap(nc); gen++;
     for (size_t j = 0; j < oc; j++) if (old[j].a) {
@@ -140,7 +147,7 @@ template <class V> struct PMap {
     free_tab(old, oc);
   }
   V& put(u64 a, u64 b, V v) {
-    if (n >= lim) grow();
+    if (__builtin_expect(n >= lim, 0)) grow();
     size_t i = hs(a, b);
     while (true) {
       S& s = t[i];
@@ -152,10 +159,10 @@ template <class V> struct PMap {
   // Find the entry for (a, b), or create it (value zeroed) if absent; `created` says which.
   // The pointer is valid until the next insertion.
   V* slot(u64 a, u64 b, bool& created) {
-    if (n >= lim) grow();
-    size_t i = hs(a, b);
+    if (__builtin_expect(n >= lim, 0)) grow();
+    size_t i = hs(a, b); PMO();
     while (true) {
-      S& s = t[i];
+      S& s = t[i]; PMP();
       if (s.a == a && s.b == b) { created = false; return &s.v; }
       if (s.a == 0) { s.a = a; s.b = b; s.v = V{}; n++; created = true; return &s.v; }
       i = (i + 1) & mask;
@@ -192,7 +199,7 @@ inline Name proj_name(u64 e) { return (Name)((e >> 1) & 0xffffffffu); }
 inline u32 proj_idx(u64 e) { return (u32)(e >> 33); }
 
 struct Val {
-  u8 k, hk, pinf, pad;
+  u8 k, hk, pinf, pad;   // pad (Neu): arguments still to come before a projection function's structure argument, plus one; 0 otherwise
   u32 a;   // Neu: constant name or bvar level; Sort: level; Str: string index
   union {
     struct { LevelList ls; Spine* sp; Val* bty; Val* red; Val* whnf; } n;
@@ -201,6 +208,8 @@ struct Val {
     struct { const mpz_class* v; } nat;
   };
 };
+
+struct VSpine { Val v; Spine s; };   // a neutral application: the value and its last elimination, allocated together
 
 struct LSub { std::vector<Name> ps; std::vector<Level> vs; Env* root; };
 
@@ -239,9 +248,24 @@ u64 s_accept = 0, s_decline = 0, s_steps = 0, s_sessions = 0;
 #else
 #define KC(x) ((void)0)
 #endif
+u64 k_match = 0, k_match_ok = 0, k_match_nodes = 0;
 u64 k_eval = 0, k_eval_hit = 0, k_app = 0, k_app_hit = 0, k_env = 0, k_env_hit = 0, k_infer = 0, k_infer_hit = 0,
     k_conv = 0, k_conv_hit = 0, k_whnf = 0, k_step = 0, k_vtype = 0, k_vtype_hit = 0, k_pirr = 0, k_eval_root = 0, k_pirr_static = 0, k_prune_would_hit = 0, k_infer_root = 0, k_const = 0;
 std::vector<std::pair<const char*, u64>> s_reasons;
+#ifdef LL_NBE_STATS
+int g_corg = 0;   // origin of the conversion in progress
+u64 q_top[16] = {0}, q_top_ne[16] = {0}, q_conv[16] = {0}, q_evalmiss[16] = {0}, q_step[16] = {0}, q_kind[8][8] = {{0}}, q_res[24] = {0};
+struct COrg { int s; COrg(int o) : s(g_corg) { if (!g_corg) g_corg = o; } ~COrg() { g_corg = s; } };
+#define CORG(o) COrg corg_guard(o)
+std::unordered_map<u64, u64> q_unf, q_pair; u64 q_pi[8] = {0};
+u64 q_hn[40] = {0}, q_hm[40] = {0}, q_hs[40] = {0}, q_allmiss = 0, q_allstep = 0;
+u64 q_dn[40] = {0}, q_dm[40] = {0};   // per declaration
+u64 q_unfold_all = 0, q_unfold_projfn = 0, q_unfold_abbrev = 0;
+#define QR(i) (q_res[i]++)
+#else
+#define CORG(o) ((void)0)
+#define QR(i) ((void)0)
+#endif
 void note_reason(const char* w) {
   for (auto& p : s_reasons) if (p.first == w) { p.second++; return; }
   s_reasons.emplace_back(w, 1);
@@ -257,7 +281,7 @@ struct Engine {
   PMap<Val*> c_head, c_type, c_unfold, c_rule, c_eval, c_env, c_bvar, c_app, c_lit, c_vtype;
   PMap<u32> c_lvl;                 // level / level-list instantiation under an LSub
   PMap<LSub*> c_lsub;
-  PMap<u8> c_pos, c_neg, c_isprop;
+  PMap<u8> c_conv, c_isprop;   // c_conv: 1 equal, 2 not equal (0: being decided, or abandoned by a probe)
   struct IEnt { Val* ty; u32 scope; };
   PMap<IEnt> c_infer, c_infer_fv;
   std::deque<mpz_class> nats;
@@ -295,8 +319,9 @@ struct Engine {
     ar.reset(scratch_session ? 0 : g_session_bytes);
     c_head.clear(); c_type.clear(); c_unfold.clear(); c_rule.clear(); c_eval.clear(); c_env.clear();
     c_bvar.clear(); c_app.clear(); c_lit.clear(); c_vtype.clear(); c_lvl.clear(); c_lsub.clear();
-    c_pos.clear(); c_neg.clear(); c_isprop.clear(); c_infer.clear(); c_frame.clear(); c_fvar.clear(); c_closed.clear(); c_quote.clear(); c_eval_fv.clear(); c_infer_fv.clear(); fv_gen = g_lctx.gen;
+    c_conv.clear(); c_isprop.clear(); c_infer.clear(); c_frame.clear(); c_fvar.clear(); c_closed.clear(); c_quote.clear(); c_eval_fv.clear(); c_infer_fv.clear(); fv_gen = g_lctx.gen;
     nats.clear(); lsubs.clear();
+    cv_key.clear(); cv_val.clear(); cv_key.push_back(NIL); cv_val.push_back(nullptr);
     groot = ar.make<Env>(); groot->jump = groot;
     s_sessions++; sess_no++;
     if (trim) malloc_trim(0);   // hand back what earlier declarations freed (the export's copies of constants)
@@ -525,23 +550,43 @@ struct Engine {
       u32 i = (u32)__builtin_ctzll(mm);
       while (!c->frame && off < i) { c = c->parent; off++; }
       Val* v;
-      if (c->frame) v = lookup(c, i - off);
-      else { if (off != i) nfail("prune"); v = c->v; }
+      if (c->frame) {   // the rest comes out of this frame's array
+        const u64 fm = c->mask; Val** fv = (Val**)c->v;
+        for (; mm; mm &= mm - 1) {
+          const u32 j = (u32)__builtin_ctzll(mm) - off;
+          if (j >= 64 || !((fm >> j) & 1)) nfail("variable outside its frame");
+          v = fv[__builtin_popcountll(fm & ((1ull << j) - 1))];
+          vs[k++] = v; h = (h + (u64)v) * 0xD6E8FEB86659FD93ull;
+        }
+        break;
+      }
+      if (off != i) nfail("prune");
+      v = c->v;
       vs[k++] = v; h = (h + (u64)v) * 0xD6E8FEB86659FD93ull;
     }
+    return intern_frame_h(env->ls, h, m, vs, k);
+  }
+  // The frame holding values vs (k of them) for the variables of mask m, one per contents.
+  Env* intern_frame(LSub* ls, Env* root, u64 m, Val** vs, u32 k) {
+    u64 h = (u64)root ^ m;
+    for (u32 j = 0; j < k; j++) h = (h + (u64)vs[j]) * 0xD6E8FEB86659FD93ull;
+    return intern_frame_h(ls, h, m, vs, k);
+  }
+  Env* intern_frame_h(LSub* ls, u64 h, u64 m, Val** vs, u32 k) {
     bool created; Env** slot = c_frame.slot(h | 1, m, created);
     if (!created) {
       Env* f = *slot;
-      if (f->ls == env->ls) {
+      if (f->ls == ls) {
         Val** fv = (Val**)f->v; u32 j = 0;
         while (j < k && fv[j] == vs[j]) j++;
         if (j == k) return f;
       }
     }
-    Env* f = ar.make<Env>(); f->jump = f;
-    Val** sl = (Val**)ar.alloc(k * sizeof(Val*));
+    Env* f = (Env*)ar.alloc(sizeof(Env) + k * sizeof(Val*));
+    Val** sl = (Val**)(f + 1);
     for (u32 j = 0; j < k; j++) sl[j] = vs[j];
-    f->v = (Val*)sl; f->ls = env->ls; f->frame = 1; f->mask = m; f->len = 64 - (u32)__builtin_clzll(m);
+    f->parent = nullptr; f->v = (Val*)sl; f->ls = ls; f->frame = 1; f->mask = m; f->len = 64 - (u32)__builtin_clzll(m);
+    f->pm = 0; f->pr = nullptr; f->jump = f;
     if (created) *slot = f;
     return f;
   }
@@ -612,6 +657,21 @@ struct Engine {
       default: return H_AXIOM;
     }
   }
+  // A projection function: a definition whose value is  fun x1 .. xn self => self.i
+  static bool is_projfn(const ConstInfo& c) {
+    if (c.projfn) return c.projfn == 2;
+    c.projfn = 1;
+    if (c.kind != CKind::Def || c.value == NIL) return false;
+    Expr b = c.value; u32 n = 0;
+    while (node(b).kind == EKind::Lam) { b = node(b).b; n++; }
+    const ExprNode& pn = node(b);
+    if (n == 0 || n > 250) return false;
+    if (pn.kind == EKind::Proj) {
+      const ExprNode& sn = node(pn.b);
+      if (sn.kind == EKind::BVar && sn.a == 0) { c.proj_nparams = n - 1; c.proj_field = pn.a; c.proj_struct = pn.name; c.projfn = 2; return true; }
+    }
+    return false;
+  }
   Val* const_head(Name n, LevelList ls) {
     if (Val** c = c_head.find(HI | n, ls)) return *c;
     // A constant that is not (yet) declared is an opaque atom: comparing terms that mention it
@@ -619,6 +679,7 @@ struct Engine {
     // does, and inference fails on it.
     const ConstInfo* ci = E->find(n);
     Val* v = ar.make<Val>(); v->k = V_NEU; v->hk = ci ? head_kind(*ci) : H_AXIOM; v->a = n; v->n.ls = ls;
+    if (ci && v->hk == H_DEF && is_projfn(*ci)) v->pad = (u8)(ci->proj_nparams + 1);
     if (ci) c_head.put(HI | n, ls, v);   // (an undeclared constant's atom is not remembered: it may be declared later)
     return v;
   }
@@ -626,15 +687,14 @@ struct Engine {
     KC(k_app);
     bool created; Val** c = c_app.slot((u64)f, e, created);
     if (!created) { KC(k_app_hit); return *c; }
-    struct VS { Val v; Spine s; };
-    VS* vs = (VS*)ar.alloc(sizeof(VS));   // every field is written below
+    VSpine* vs = (VSpine*)ar.alloc(sizeof(VSpine));   // every field is written below
     Val* v = &vs->v; *c = v;
     Spine* s = &vs->s;
     Spine* fp = f->n.sp;
     s->prev = fp; s->e = e;
     s->len = (fp ? fp->len : 0) + 1;
     s->nproj = (fp ? fp->nproj : 0) + (u32)(e & 1);
-    v->k = V_NEU; v->hk = f->hk; v->pinf = 0; v->pad = 0; v->a = f->a;
+    v->k = V_NEU; v->hk = f->hk; v->pinf = 0; v->pad = f->pad > 1 ? f->pad - 1 : 0; v->a = f->a;
     v->n.ls = f->n.ls; v->n.sp = s; v->n.bty = f->n.bty; v->n.red = nullptr; v->n.whnf = nullptr;
     return v;
   }
@@ -663,7 +723,14 @@ struct Engine {
     const ExprNode* np = &g_node_base[e];
     switch (np->kind) {
       case EKind::BVar: return lookup(env, np->a);
-      case EKind::Const: if (!env->ls) { KC(k_const); return const_head(np->name, np->lvls); } break;
+      case EKind::Const:
+        if (!env->ls) {   // the session's value of this constant term, found through the node itself
+          KC(k_const);
+          const u32 ix = np->c;
+          if (ix < cv_key.size() && cv_key[ix] == e) return cv_val[ix];
+          return const_node(e);
+        }
+        break;
       case EKind::App: case EKind::Lam: case EKind::Pi: case EKind::Let: case EKind::Proj:
         if (!(np->flags & 1)) return eval_cached(env, e);
         break;
@@ -671,7 +738,60 @@ struct Engine {
     }
     return eval_other(env, e);
   }
+  // A constant term's head value, remembered in a table whose index the node keeps in a field
+  // constants do not otherwise use (`c`); the entry names the node, so an index left by an
+  // earlier session or by the other engine is simply not believed.
+  std::vector<Expr> cv_key; std::vector<Val*> cv_val;
+  __attribute__((noinline)) Val* const_node(Expr e) {
+    const ExprNode n = node(e);
+    Val* v = const_head(n.name, n.lvls);
+    if (!E->find(n.name)) return v;   // (an undeclared constant's atom is not remembered)
+    const_cast<ExprNode&>(node(e)).c = (u32)cv_key.size();
+    cv_key.push_back(e); cv_val.push_back(v);
+    return v;
+  }
+  // An application of a variable or a constant to up to four arguments that are themselves
+  // variables, constants, sorts or literals is evaluated outright: building it costs less than
+  // finding the environment to key it by and looking it up.  (The class is remembered in the
+  // node's binder-info byte, which applications do not use.)
+  static constexpr u8 APP_SMALL = 0x11, APP_OTHER = 0x12;
+  static bool leaf_kind(EKind k) { return k == EKind::BVar || k == EKind::Const || k == EKind::Sort || k == EKind::Lit; }
+  __attribute__((noinline)) u8 classify_app(Expr e) {
+    Expr h = e; u32 n = 0; bool ok = true;
+    while (node(h).kind == EKind::App) { if (!leaf_kind(node(node(h).b).kind)) ok = false; h = node(h).a; n++; }
+    const EKind hk = node(h).kind;
+    const u8 c = (ok && n <= 4 && (hk == EKind::BVar || hk == EKind::Const)) ? APP_SMALL : APP_OTHER;
+    const_cast<ExprNode&>(node(e)).binfo = (BInfo)c;
+    return c;
+  }
+  Val* eval_small_app(Env* env, Expr e) {
+    Expr args[4]; u32 n = 0; Expr h = e;
+    while (node(h).kind == EKind::App) { args[n++] = node(h).b; h = node(h).a; }
+    Val* fv = eval(env, h);
+    while (n > 0) {
+      Val* a = eval(env, args[--n]);
+      fv = fv->k == V_LAM ? apply_other(fv, a) : apply(fv, a);
+    }
+    return fv;
+  }
+#ifdef LL_ORIGINS
+#define ORIGIN __attribute__((noinline))
+#else
+#define ORIGIN inline
+#endif
+  ORIGIN Val* eval_arg(Env* env, Expr e) { return eval(env, e); }       // an argument's value, for a dependent codomain
+  ORIGIN Val* eval_codomain(Env* env, Expr e) { return eval(env, e); }  // the type of an application
+  ORIGIN Val* eval_domain(Env* env, Expr e) { return eval(env, e); }    // an expected type, when it was not matched as a term
+  ORIGIN bool conv_fallback(u32 d, Val* a, Val* b) { return conv_types(d, a, b); }
+  ORIGIN Val* infer_arg(bool chk, Env* env, u32 d, Expr e) { return infer(chk, env, d, e); }
+  ORIGIN Val* infer_head(bool chk, Env* env, u32 d, Expr e) { return infer(chk, env, d, e); }
   __attribute__((noinline)) Val* eval_cached(Env* env, Expr e) {
+    { const ExprNode* np = &g_node_base[e];
+      if (np->kind == EKind::App && np->loose_bvar_range && e < fvm_n) {
+        u8 c = (u8)np->binfo;
+        if (c == 0) c = classify_app(e);
+        if (c == APP_SMALL) return eval_small_app(env, e);
+      } }
     Env* ke = key_env(env, e);
     KC(k_eval);
     bool created; Val** slotp = c_eval.slot((u64)ke, e, created);
@@ -718,7 +838,7 @@ struct Engine {
     const ExprNode n = node(e);
     env = ke;
 #ifdef LL_NBE_STATS
-    ectx_miss[ectx]++;
+    ectx_miss[ectx]++; q_evalmiss[g_corg]++; q_allmiss++;
 #endif   // e's variables have the same values there
 
     size_t gen0 = tab->gen;
@@ -729,8 +849,16 @@ struct Engine {
         SVec<Expr, 16> args; Expr f = e;
         while (node(f).kind == EKind::App) { args.push(node(f).b); f = node(f).a; }
         args.reverse();
-        Val* fv = eval(env, f);
         size_t i = 0, m = args.size();
+        Val* fv = nullptr;
+        if (node(f).kind == EKind::Const) {   // a projection function with its structure argument: the parameters are not needed
+          const ConstInfo* ci = E->find(node(f).name);
+          if (ci && ci->kind == CKind::Def && is_projfn(*ci) && m > ci->proj_nparams) {
+            Val* sv = eval(env, args[ci->proj_nparams]);
+            if (sv->k == V_NEU || sv->k == V_STR) { fv = do_proj(sv, ci->proj_struct, ci->proj_field); i = ci->proj_nparams + 1; }
+          }
+        }
+        if (!fv) fv = eval(env, f);
         while (i < m) {
           if (fv->k == V_LAM) {
             Env* e2 = extend(fv->lam.env, eval(env, args[i++]));
@@ -763,8 +891,20 @@ struct Engine {
   }
 
   __attribute__((always_inline)) Val* apply(Val* f, Val* a) {
-    if (f->k == V_NEU && a->k != V_NAT) return neu_app(f, (u64)a);   // the common case
+    if (f->k == V_NEU && a->k != V_NAT) {   // the common case
+      if (__builtin_expect(f->pad == 1, 0)) return apply_projfn(f, a);
+      return neu_app(f, (u64)a);
+    }
     return apply_other(f, a);
+  }
+  // A projection function meets its structure argument: the application is the projection
+  // itself (one delta and one beta step, taken here rather than by every conversion that meets
+  // the folded form), so `Prod.fst p` and `p.1` are one value, and so are two paths through a
+  // class hierarchy that pick the same fields.
+  __attribute__((noinline)) Val* apply_projfn(Val* f, Val* a) {
+    const ConstInfo* ci = E->find(f->a);
+    if (!ci || ci->projfn != 2 || (a->k != V_NEU && a->k != V_STR)) return neu_app(f, (u64)a);
+    return do_proj(a, ci->proj_struct, ci->proj_field);
   }
   __attribute__((noinline)) Val* apply_other(Val* f, Val* a) {
     switch (f->k) {
@@ -852,7 +992,7 @@ struct Engine {
     else if (fn == N.Nat_land) r = a & b;
     else if (fn == N.Nat_lor) r = a | b;
     else if (fn == N.Nat_xor) r = a ^ b;
-    else if (fn == N.Nat_shiftLeft) { if (!b.fits_ulong_p() || b > (1u << 26)) return nullptr; mpz_mul_2exp(r.get_mpz_t(), a.get_mpz_t(), b.get_ui()); }
+    else if (fn == N.Nat_shiftLeft) { if (a == 0) r = 0; else if (!b.fits_ulong_p() || b > (1u << 26)) return nullptr; else mpz_mul_2exp(r.get_mpz_t(), a.get_mpz_t(), b.get_ui()); }
     else if (fn == N.Nat_shiftRight) { if (!b.fits_ulong_p()) r = 0; else mpz_fdiv_q_2exp(r.get_mpz_t(), a.get_mpz_t(), b.get_ui()); }
     else return nullptr;
     return mk_nat(std::move(r));
@@ -868,6 +1008,14 @@ struct Engine {
       if (v->a == N.Nat_succ && v->n.sp && v->n.sp->len == 1 && !v->n.sp->nproj) { succs++; v = (Val*)v->n.sp->e; continue; }
       return false;
     }
+  }
+  static bool is_lit(Val* v) { return v->k == V_NAT || (v->k == V_NEU && v->hk == H_CTOR && v->a == N.Nat_zero && !v->n.sp); }
+  // v as a numeral after weak-head reduction only: a literal or Nat.zero
+  bool as_lit(u32 d, Val* v, mpz_class& out) {
+    v = whnf(d, v);
+    if (v->k == V_NAT) { out = *v->nat.v; return true; }
+    if (v->k == V_NEU && v->hk == H_CTOR && v->a == N.Nat_zero && !v->n.sp) { out = 0; return true; }
+    return false;
   }
   Val* nat_to_ctor(Val* v) {
     const mpz_class& x = *v->nat.v;
@@ -948,9 +1096,24 @@ struct Engine {
       return r;
     }
     KC(k_step);
+#ifdef LL_NBE_STATS
+    q_step[g_corg]++; q_allstep++;
+#endif
     tick();
     Val* r = v->hk == H_DEF ? unfold_nc(d, v) : v->hk == H_REC ? iota_nc(d, v) : quot_nc(d, v);
     v->n.red = r ? r : STUCK;
+    return r;
+  }
+  // One step, then the recursor, quotient and let steps that follow it (Lean's whnf_core after
+  // an unfolding): the intermediate terms are not compared.  Stops early at `other`.
+  Val* step_core(u32 d, Val* v, Val* other) {
+    Val* r = step(d, v);
+    if (!r) return nullptr;
+    while (r != other && r->k == V_NEU && (r->hk == H_REC || r->hk == H_QUOT || let_var(r))) {
+      Val* r2 = step(d, r);
+      if (!r2) break;
+      r = r2;
+    }
     return r;
   }
   Val* unfold_const(const ConstInfo& c, LevelList ls) {
@@ -961,17 +1124,30 @@ struct Engine {
   }
   Val* unfold_nc(u32 d, Val* v) {
     if (is_nat_binop(v->a) && v->n.sp && v->n.sp->len == 2 && !v->n.sp->nproj) {
-      // computed when both operands are numerals; an operand with a bound variable is not
-      // tried (reducing `x + 57343` towards a numeral walks 57343 successors before failing)
+      // computed when both operands are numerals.  Closed operands are reduced all the way to a
+      // numeral (through successors: reducing `x + 57343` towards a numeral would walk 57343
+      // successors before failing).  With a bound variable in one of them, the operation is
+      // operands are taken to weak-head normal form, where Lean's kernel wants a literal or
+      // Nat.zero.  If neither is a numeral as it stands, the second goes first (the definitions
+      // recurse on it, so it is reduced in any case) and the first only if that gave a numeral;
+      // and while the arguments of a common head are being compared on a budget (a probe) it is
+      // not tried at all: the budget counts comparisons, and reducing `Nat.shiftRight p k` peels
+      // k bits down to the free p within a single one.
       Val* a = (Val*)v->n.sp->prev->e; Val* b = (Val*)v->n.sp->e;
       mpz_class x, y;
-      if (closed(a) && closed(b) && as_nat(d, a, x) && as_nat(d, b, y)) {
+      if ((closed(a) && closed(b)) ? (as_nat(d, a, x) && as_nat(d, b, y))
+                                   : ((is_lit(a) || is_lit(b)) ? (as_lit(d, a, x) && as_lit(d, b, y))
+                                                               : (!probing && as_lit(d, b, y) && as_lit(d, a, x)))) {
         if (Val* r = nat_binop(v->a, x, y)) return r;
       }
     }
     const ConstInfo* c = E->find(v->a);
     if (!c || !c->is_delta() || c->lparams.size() != g_levels->list_size(v->n.ls)) return nullptr;
     ECTX(2);
+#ifdef LL_NBE_STATS
+    q_unfold_all++; if (is_projfn(*c) && v->n.sp && v->n.sp->len > c->proj_nparams) q_unfold_projfn++;
+    if (c->hint == HintKind::Abbrev) q_unfold_abbrev++;
+#endif
     Val* h = unfold_const(*c, v->n.ls);
     if (!v->n.sp) return h;
     SVec<u64, 16> es; elims(v->n.sp, es);
@@ -1020,7 +1196,7 @@ struct Engine {
     SVec<u64, 16> targs; elims(t->n.sp, targs);
     if (targs.size() < rec.nparams) return nullptr;
     Val* ctor = apply_many(const_head(ind->ctors[0], t->n.ls), (Val**)targs.data(), rec.nparams);
-    if (!conv_types(d, t, value_type(d, ctor))) return nullptr;
+    CORG(4); if (!conv_types(d, t, value_type(d, ctor))) return nullptr;
     return ctor;
   }
   Val* to_ctor_when_struct(u32 d, Name induct, Val* major) {
@@ -1203,10 +1379,146 @@ struct Engine {
     explicit ProbeSave(Engine& e) : g(e), sp(e.probing), se(e.exhausted), sl(e.probe_left) { g.probing = false; g.exhausted = false; }
     ~ProbeSave() { g.probing = sp; g.exhausted = se; g.probe_left = sl; }
   };
+  bool in_conv_top = false;
   bool conv_types(u32 d, Val* a, Val* b) {
     ECTX(13);
+#ifdef LL_NBE_STATS
+    if (!g_corg) g_corg = 15;
+    q_top[g_corg]++; if (a != b) q_top_ne[g_corg]++;
+    struct R { int s; ~R() { g_corg = s; } } rr{g_corg == 15 ? 0 : g_corg};
+    struct H { Engine* g; u32 d; Val* a; Val* b; bool top; u64 m0, s0; ~H() { if (!top) return; u64 m = q_allmiss - m0, st = q_allstep - s0; int bk = 0; while ((1ull << bk) <= m && bk < 39) bk++; q_hn[bk]++; q_hm[bk] += m; q_hs[bk] += st;
+      static const bool smp = getenv("LL_CONV_SAMPLE") != nullptr; static u64 cnt = 0;
+      if (smp && bk >= 7 && bk <= 10 && (++cnt % 4001) == 0 && !std::uncaught_exceptions()) { try { std::string x = expr_str(g->quote(d, a)), y = expr_str(g->quote(d, b)); std::cerr << "CONV misses " << m << " steps " << st << " org " << g_corg << "\n   L: " << x.substr(0, 600) << "\n   R: " << y.substr(0, 600) << "\n"; } catch (...) {} } } } hh{this, d, a, b, a != b && !in_conv_top, q_allmiss, q_allstep};
+    struct T { bool& f; bool s; ~T() { f = s; } } tt{in_conv_top, in_conv_top}; in_conv_top = true;
+#endif
     ProbeSave ps(*this);
     return conv(d, a, b);
+  }
+
+  // ---------------------------------------------------------------- a value against a term
+  //
+  // Is v the value of term e under env?  Answered from the shapes alone.  An application of a
+  // constant, or of a variable bound to a neutral value, evaluates to the neutral with that head
+  // and those arguments, so v matches when its head and its spine do, argument by argument,
+  // down to variables whose values are the very same pointers.  `true` means definitionally
+  // equal, by congruence; `false` means not decided here, and the caller then evaluates e and
+  // runs the conversion proper.  Nothing is evaluated on e's side, which is the point: most of
+  // the types that are compared are equal as written, and building the second one only to
+  // find it identical costs far more than walking it.  A budget of visited nodes bounds the
+  // walk (terms share their parts, a walk does not).
+  u32 match_left = 0;
+  // the neutral whose spine is sp, a prefix of v's
+  Val* spine_val(Val* v, Spine* sp) { return sp ? &((VSpine*)((char*)sp - offsetof(VSpine, s)))->v : head_of(v); }
+  bool match(u32 d, Val* v, Env* env, Expr e) {
+    if (match_left == 0) return false;
+    match_left--;
+    KC(k_match_nodes);
+    const ExprNode* np = &g_node_base[e];
+    switch (np->kind) {
+      case EKind::BVar: return lookup(env, np->a) == v;
+      case EKind::Sort: return v->k == V_SORT && level_eq(v->a, inst_level(env->ls, np->a));
+      case EKind::Const: {
+        if (v->k != V_NEU || v->n.sp || v->hk == H_BVAR || v->hk == H_FVAR || v->a != np->name) return false;
+        LevelList ls = env->ls ? inst_levels(env->ls, np->lvls) : np->lvls;
+        return v->n.ls == ls || levels_eq(v->n.ls, ls);
+      }
+      case EKind::Lit:
+        if (np->b == (u32)LitKind::Nat) return v->k == V_NAT && *v->nat.v == g_exprs->nat_lits[np->a];
+        return v->k == V_STR && v->a == np->a;
+      case EKind::App: return match_app(d, v, env, e);
+      case EKind::Pi: case EKind::Lam: return match_binder(d, v, env, e);
+      case EKind::Proj: {
+        if (v->k != V_NEU || !v->n.sp || v->n.sp->e != proj_code(np->name, np->a)) return false;
+        Expr b = np->b;
+        return match(d, spine_val(v, v->n.sp->prev), env, b);
+      }
+      default: return false;
+    }
+  }
+  bool match_app(u32 d, Val* v, Env* env, Expr e) {
+    if (v->k != V_NEU) return false;
+    // One pass down e's spine and back along v's, last argument first.  An argument that does
+    // not match is remembered: if the head turns out to be a constant whose signature says the
+    // position holds a proof, it need not match (every other argument does, so the two proofs
+    // have the same type).
+    Spine* p = v->n.sp;
+    Expr cur = e;
+    u32 t = 0, nbad = 0, bad[4];
+    while (true) {
+      const ExprNode* cn = &g_node_base[cur];
+      if (cn->kind != EKind::App) break;
+      if (!p) return false;
+      if (is_proj_elim(p->e)) {
+        // v has a projection here: e's remaining part must be a projection function applied to
+        // its parameters and its structure argument, which evaluates to that projection
+        if (nbad) return false;
+        Expr h = cur; u32 k = 0;
+        while (node(h).kind == EKind::App) { h = node(h).a; k++; }
+        if (node(h).kind != EKind::Const) return false;
+        const ConstInfo* ci = E->find(node(h).name);
+        if (!ci || ci->kind != CKind::Def || !is_projfn(*ci) || k != ci->proj_nparams + 1) return false;
+        if (p->e != proj_code(ci->proj_struct, ci->proj_field)) return false;
+        return match(d, spine_val(v, p->prev), env, node(cur).b);
+      }
+      const Expr a = cn->b;
+      Val* av = (Val*)p->e;
+      const ExprNode* an = &g_node_base[a];
+      if (an->kind == EKind::BVar ? lookup(env, an->a) != av : !match(d, av, env, a)) {
+        if (nbad == 4) return false;
+        bad[nbad++] = t;
+      }
+      cur = node(cur).a; p = p->prev; t++;
+    }
+    const ExprNode hn = node(cur);
+    if (hn.kind == EKind::Const) {
+      if (p || v->hk == H_BVAR || v->hk == H_FVAR || v->a != hn.name) return false;
+      const LevelList ls = env->ls ? inst_levels(env->ls, hn.lvls) : hn.lvls;
+      if (v->n.ls != ls && !levels_eq(v->n.ls, ls)) return false;
+      if (nbad) {
+        const Sig* sg = sig_of(v->a, v->n.ls);
+        for (u32 b = 0; b < nbad; b++) { const u32 pos = t - 1 - bad[b]; if (pos >= 64 || !((sg->arg_prop >> pos) & 1)) return false; }
+      }
+      return true;
+    }
+    if (hn.kind == EKind::BVar) {
+      if (nbad) return false;
+      Val* u = lookup(env, hn.a);
+      if (u->k != V_NEU || u->hk != v->hk || u->a != v->a || p != u->n.sp) return false;
+      return u->hk == H_BVAR ? u->n.bty == v->n.bty : (u->hk == H_FVAR || u->n.ls == v->n.ls);
+    }
+    return false;
+  }
+  bool match_binder(u32 d, Val* v, Env* env, Expr e) {
+    const ExprNode n = node(e);
+    const bool pi = n.kind == EKind::Pi;
+    if (v->k != (pi ? V_PI : V_LAM)) return false;
+    Env* venv = pi ? v->pi.env : v->lam.env;
+    if ((pi ? v->pi.body : v->lam.body) == n.b && !(pi && v->pinf) && (pi ? v->pi.dome : v->lam.dom) == n.a) {
+      // the same closure term: equal when the environments agree on its variables
+      if (venv == env) return true;
+      if (venv->ls != env->ls || e >= fvm_n) return false;
+      u64 m = fv_mask(e);
+      if (m == ~0ull) return false;
+      for (; m; m &= m - 1) { u32 i = (u32)__builtin_ctzll(m); if (lookup(venv, i) != lookup(env, i)) return false; }
+      return true;
+    }
+    // under the binder: v's body as a value (an inferred type's is remembered), e's as a term
+    Val* dv = pi ? pi_dom(v) : lam_dom(v);
+    if (!match(d, dv, env, n.a)) return false;
+    Val* x = fresh(d, dv);
+    Val* bv = pi ? inst_pi(d + 1, v, x) : apply(v, x);
+    return match(d + 1, bv, extend(env, x), n.b);
+  }
+  // at is the value of the type term e under env: by its shape, or else by conversion
+  bool type_is(u32 d, Val* at, Env* env, Expr e, int org) {
+    KC(k_match);
+    const u32 saved = match_left; match_left = 4096;
+    const bool m = match(d, at, env, e);
+    match_left = saved;
+    if (m) { KC(k_match_ok); return true; }
+    CORG(org); (void)org;
+    Val* tv; { ECTX(8); tv = eval_domain(env, e); }
+    return conv_fallback(d, tv, at);
   }
 
   // ---- relevance signatures
@@ -1278,12 +1590,15 @@ struct Engine {
     u64 ka = (u64)x < (u64)y ? (u64)x : (u64)y, kb = (u64)x < (u64)y ? (u64)y : (u64)x;
     bool cache = !(x->k == V_SORT || x->k == V_NAT || x->k == V_STR) || !(y->k == V_SORT || y->k == V_NAT || y->k == V_STR);
     KC(k_conv);
-    if (cache) {
-      if (c_pos.find(ka, kb)) { KC(k_conv_hit); return true; }
-      if (c_neg.find(ka, kb)) { KC(k_conv_hit); return false; }
-    }
-    bool r = conv_nc(d, x, y);
-    if (cache) { if (r) c_pos.put(ka, kb, 1); else if (!exhausted) c_neg.put(ka, kb, 1); }
+#ifdef LL_NBE_STATS
+    q_conv[g_corg]++; q_kind[x->k][y->k]++;
+#endif
+    if (!cache) return conv_nc(d, x, y);
+    bool created; u8* sl = c_conv.slot(ka, kb, created);
+    if (!created && *sl) { KC(k_conv_hit); return *sl == 1; }
+    const size_t gen0 = c_conv.gen;
+    const bool r = conv_nc(d, x, y);
+    if (r || !exhausted) { if (c_conv.gen == gen0) *sl = r ? 1 : 2; else c_conv.put(ka, kb, r ? 1 : 2); }
     return r;
   }
   // Two closures of the same terms whose environments give the variables those terms mention
@@ -1310,11 +1625,17 @@ struct Engine {
     return true;
   }
   bool conv_binder(u32 d, Val* x, Val* y) {
-    if (same_closure(x, y)) return true;
+    if (same_closure(x, y)) { QR(2); return true; }
+#ifdef LL_NBE_STATS
+    if (x->k == V_PI) { q_pi[(x->pinf ? 1 : 0) + (y->pinf ? 2 : 0)]++; if (x->pi.body == y->pi.body) q_pi[4]++; if (x->pi.body == y->pi.body && (x->pi.dom == y->pi.dom || (!x->pi.dom && !y->pi.dom && x->pi.dome == y->pi.dome))) q_pi[5]++; }
+    else { if (x->lam.body == y->lam.body) q_pi[6]++; if (x->lam.body == y->lam.body && x->lam.dom == y->lam.dom) q_pi[7]++; }
+#endif
     Val* dx = x->k == V_LAM ? lam_dom(x) : pi_dom(x);
     Val* dy = y->k == V_LAM ? lam_dom(y) : pi_dom(y);
     if (!conv(d, dx, dy)) return false;
-    Val* v = fresh(d, dx);
+    // The variable carries the domain of the side whose body was inferred (a lambda's type):
+    // that body was checked under exactly this variable, and its inference is remembered.
+    Val* v = fresh(d, (y->k == V_PI && y->pinf) ? dy : dx);
     Val* bx = x->k == V_LAM ? apply(x, v) : inst_pi(d + 1, x, v);
     Val* by = y->k == V_LAM ? apply(y, v) : inst_pi(d + 1, y, v);
     return conv(d + 1, bx, by);
@@ -1382,7 +1703,7 @@ struct Engine {
         case V_SORT: return level_eq(x->a, y->a);
         case V_NAT: return *x->nat.v == *y->nat.v;
         case V_STR: return x->a == y->a || g_exprs->str_lits[x->a] == g_exprs->str_lits[y->a];
-        case V_PI: case V_LAM: return conv_binder(d, x, y);
+        case V_PI: case V_LAM: QR(x->k == V_PI ? 0 : 1); return conv_binder(d, x, y);
         default: break;
       }
     }
@@ -1391,39 +1712,51 @@ struct Engine {
       Val* px = nat_pred(x); Val* py = px ? nat_pred(y) : nullptr;
       if (px && py) return conv(d, px, py);
     }
-    if (x->k == V_NEU && y->k == V_NEU && !reducible(x) && same_head(x, y) && conv_spine(d, x->n.sp, y->n.sp, skip_mask(x))) return true;
-    if (reducible(x) || reducible(y)) return conv_delta(d, x, y);
+    if (x->k == V_NEU && y->k == V_NEU && !reducible(x) && same_head(x, y)) { QR(3); if (conv_spine(d, x->n.sp, y->n.sp, skip_mask(x))) { QR(4); return true; } }
+    if (reducible(x) || reducible(y)) { QR(5); return conv_delta(d, x, y); }
+    QR(6);
     return conv_cold(d, x, y);
   }
   bool conv_delta(u32 d, Val* x, Val* y) {
     if (let_var(x)) return conv(d, step(d, x), y);
     if (let_var(y)) return conv(d, x, step(d, y));
     bool same = x->k == V_NEU && y->k == V_NEU && same_head(x, y);
-    if (same && probe_spine(d, x->n.sp, y->n.sp, skip_mask(x))) return true;
+    if (same) QR(7);
+    if (same && probe_spine(d, x->n.sp, y->n.sp, skip_mask(x))) { QR(8); return true; }
     int pi = proof_irrel(d, x, y);
-    if (pi >= 0) return pi;
+    if (pi >= 0) { QR(9); return pi; }
+    QR(10);
+#ifdef LL_NBE_STATS
+    { u32 hx = x->k == V_NEU ? x->a + (x->hk << 28) : 0xF0000000u + x->k, hy = y->k == V_NEU ? y->a + (y->hk << 28) : 0xF0000000u + y->k;
+      q_pair[((u64)hx << 32) | hy]++; }
+#endif
     bool xi = x->k == V_NEU && (x->hk == H_REC || x->hk == H_QUOT), yi = y->k == V_NEU && (y->hk == H_REC || y->hk == H_QUOT);
-    if (xi) { if (Val* r = step(d, x)) return conv(d, r, y); }
-    if (yi) { if (Val* r = step(d, y)) return conv(d, x, r); }
+    if (xi) { if (Val* r = step_core(d, x, y)) return conv(d, r, y); }
+    if (yi) { if (Val* r = step_core(d, y, x)) return conv(d, x, r); }
     bool xd = x->k == V_NEU && x->hk == H_DEF, yd = y->k == V_NEU && y->hk == H_DEF;
     if (xd && yd) {
       int c = x->a == y->a ? 0 : hint_cmp(x->a, y->a);
       if (c < 0) {
-        if (Val* r = step(d, x)) return conv(d, r, y);
-        if (Val* r = step(d, y)) return conv(d, x, r);
+        if (Val* r = step_core(d, x, y)) return conv(d, r, y);
+        if (Val* r = step_core(d, y, x)) return conv(d, x, r);
       } else if (c > 0) {
-        if (Val* r = step(d, y)) return conv(d, x, r);
-        if (Val* r = step(d, x)) return conv(d, r, y);
+        if (Val* r = step_core(d, y, x)) return conv(d, x, r);
+        if (Val* r = step_core(d, x, y)) return conv(d, r, y);
       } else {
-        Val* rx = step(d, x); Val* ry = step(d, y);
+        Val* rx = step_core(d, x, y); Val* ry = step_core(d, y, x);
         if (rx || ry) return conv(d, rx ? rx : x, ry ? ry : y);
       }
     } else if (xd) {
-      if (Val* r = step(d, x)) return conv(d, r, y);
+      // Only this side can still reduce, and the other is no definition a step could meet
+      // halfway: nothing is decided before the weak-head normal form, so it is taken at once.
+      if (!reducible(y)) { Val* r = whnf(d, x); if (r != x) return conv(d, r, y); }
+      else if (Val* r = step_core(d, x, y)) return conv(d, r, y);
     } else if (yd) {
-      if (Val* r = step(d, y)) return conv(d, x, r);
+      if (!reducible(x)) { Val* r = whnf(d, y); if (r != y) return conv(d, x, r); }
+      else if (Val* r = step_core(d, y, x)) return conv(d, x, r);
     }
-    if (same && conv_spine(d, x->n.sp, y->n.sp, skip_mask(x))) return true;
+    if (same && conv_spine(d, x->n.sp, y->n.sp, skip_mask(x))) { QR(11); return true; }
+    QR(12);
     return conv_cold(d, x, y);
   }
   bool conv_cold(u32 d, Val* x, Val* y) {
@@ -1449,7 +1782,7 @@ struct Engine {
     if (len != c->nparams + c->nfields) return false;
     if (!E->is_structure_like(c->induct)) return false;
     if (x->k == V_SORT || x->k == V_PI) return false;
-    if (!conv_types(d, value_type(d, x), value_type(d, y))) return false;
+    CORG(5); if (!conv_types(d, value_type(d, x), value_type(d, y))) return false;
     SVec<u64, 16> ys; elims(y->n.sp, ys);
     for (u32 i = 0; i < c->nfields; i++)
       if (!conv(d, do_proj(x, c->induct, i), (Val*)ys[c->nparams + i])) return false;
@@ -1463,7 +1796,7 @@ struct Engine {
     if (!I || I->is_rec || I->ctors.size() != 1 || I->nindices != 0) return false;
     const ConstInfo* c = E->find(I->ctors[0]);
     if (!c || c->nfields != 0) return false;
-    return conv_types(d, t, value_type(d, y));
+    CORG(6); return conv_types(d, t, value_type(d, y));
   }
   // 1: equal as proofs of the same proposition; 0: proofs of different propositions; -1: not proofs
   int proof_irrel(u32 d, Val* x, Val* y) {
@@ -1473,7 +1806,7 @@ struct Engine {
     if (static_proof(x) == 0 || static_proof(y) == 0) { KC(k_pirr_static); return -1; }
     Val* tx = value_type(d, x);
     if (!is_prop_type(d, tx)) return -1;
-    return conv_types(d, tx, value_type(d, y)) ? 1 : 0;
+    CORG(7); return conv_types(d, tx, value_type(d, y)) ? 1 : 0;
   }
 
   // ---------------------------------------------------------------- type inference
@@ -1498,10 +1831,10 @@ struct Engine {
   }
   __attribute__((noinline)) Val* infer_cached(bool chk, Env* env, u32 d, Expr e) {
     Env* ke = key_env(env, e);
-    IEnt* ce = c_infer.find((u64)ke, e);
+    bool created; IEnt* ce = c_infer.slot((u64)ke, e, created);
     KC(k_infer);
-    if (ce && (!chk || ce->scope == scope)) { KC(k_infer_hit); return ce->ty; }
-    return infer_slow(chk, env, d, e, ke, &c_infer);
+    if (ce->ty && (!chk || ce->scope == scope)) { KC(k_infer_hit); return ce->ty; }
+    return infer_slow(chk, env, d, e, ke, &c_infer, ce);
   }
   __attribute__((noinline)) Val* infer_other(bool chk, Env* env, u32 d, Expr e) {
     const ExprNode n = node(e);
@@ -1532,14 +1865,14 @@ struct Engine {
     // a term with a free variable: cached apart (see sync_fv)
     sync_fv();
     Env* ke = key_env(env, e);
-    IEnt* ce = c_infer_fv.find((u64)ke, e);
-    if (ce && (!chk || ce->scope == scope)) return ce->ty;
-    return infer_slow(chk, env, d, e, ke, &c_infer_fv);
+    bool created; IEnt* ce = c_infer_fv.slot((u64)ke, e, created);
+    if (ce->ty && (!chk || ce->scope == scope)) return ce->ty;
+    return infer_slow(chk, env, d, e, ke, &c_infer_fv, ce);
   }
-  __attribute__((noinline)) Val* infer_slow(bool chk, Env* env, u32 d, Expr e, Env* ke, PMap<IEnt>* tab) {
+  __attribute__((noinline)) Val* infer_slow(bool chk, Env* env, u32 d, Expr e, Env* ke, PMap<IEnt>* tab, IEnt* ce) {
     const ExprNode n = node(e);
     env = ke;
-    IEnt* ce;
+    const size_t gen0 = tab->gen;
     Guard g(*this);
     Val* r;
     switch (n.kind) {
@@ -1553,34 +1886,36 @@ struct Engine {
         // argument's type, and an argument the rest of the type does not mention is not
         // evaluated at all (a placeholder keeps the de Bruijn positions; the free-variable masks
         // are exact, so it is never looked up).
-        Val* ft = infer(chk, env, d, f);
+        Val* ft = infer_head(chk, env, d, f);
         Env* tenv = nullptr; Expr texpr = NIL;
         for (size_t i = 0; i < args.size(); i++) {
-          Val* dom; Expr body; Env* benv; bool pinf = false;
+          Val* dom = nullptr; Expr body; Env* benv; bool pinf = false;
+          Expr dome = NIL;   // the domain as a term under benv, while it has not been evaluated
           if (tenv) {
             const ExprNode pn = node(texpr);
-            body = pn.b; benv = tenv;
-            { ECTX(8); dom = chk ? eval(tenv, pn.a) : nullptr; }
+            body = pn.b; benv = tenv; dome = pn.a;
           } else {
             Val* p = whnf(d, ft);
             if (p->k != V_PI) nfail("function expected");
             body = p->pi.body; benv = p->pi.env; pinf = p->pinf;
-            { ECTX(8); dom = chk ? pi_dom(p) : nullptr; }
+            if (pinf || p->pi.dom) { ECTX(8); dom = chk ? pi_dom(p) : nullptr; }
+            else dome = p->pi.dome;
             if (pinf) {   // an inference closure: instantiate it as a value
-              if (chk) { Val* at = infer(true, env, d, args[i]); if (!conv_types(d, dom, at)) nfail("application type mismatch"); }
+              if (chk) { Val* at = infer(true, env, d, args[i]); CORG(2); if (!conv_types(d, dom, at)) nfail("application type mismatch"); }
               Val* av; { ECTX(1); av = node(body).loose_bvar_range == 0 ? nullptr : eval(env, args[i]); }
               ft = inst_pi(d, p, av);
               continue;
             }
           }
           if (chk) {
-            Val* at = infer(true, env, d, args[i]);
-            if (!conv_types(d, dom, at)) nfail("application type mismatch");
+            Val* at = infer_arg(true, env, d, args[i]);
+            if (dom) { CORG(1); if (!conv_types(d, dom, at)) nfail("application type mismatch"); }
+            else if (!type_is(d, at, benv, dome, 1)) nfail("application type mismatch");
           }
-          Val* av; { ECTX(1); av = (fv_mask(body) & 1) ? eval(env, args[i]) : &g_unused; }
+          Val* av; { ECTX(1); av = (fv_mask(body) & 1) ? eval_arg(env, args[i]) : &g_unused; }
           Env* e2 = extend(benv, av);
           if (node(body).kind == EKind::Pi && i + 1 < args.size()) { tenv = e2; texpr = body; }
-          else { tenv = nullptr; ft = eval(e2, body); }
+          else { tenv = nullptr; ft = eval_codomain(e2, body); }
         }
         r = ft; break;
       }
@@ -1602,7 +1937,7 @@ struct Engine {
         if (chk) {
           sort_level(d, infer(true, env, d, n.a));
           Val* vt = infer(true, env, d, n.b);
-          if (!conv_types(d, eval(env, n.a), vt)) nfail("let value type mismatch");
+          if (!type_is(d, vt, env, n.a, 3)) nfail("let value type mismatch");
         }
         r = infer(chk, extend(env, eval(env, n.b)), d, n.c);
         break;
@@ -1615,8 +1950,8 @@ struct Engine {
       }
       default: nfail("unexpected term");
     }
-    ce = tab->find((u64)ke, e);
-    if (!ce || chk) tab->put((u64)ke, e, IEnt{r, chk ? scope : 0u});
+    // (the slot was reserved by the lookup; it has moved if the table grew meanwhile)
+    if (tab->gen == gen0) *ce = IEnt{r, chk ? scope : 0u}; else tab->put((u64)ke, e, IEnt{r, chk ? scope : 0u});
     return r;
   }
 
@@ -1741,12 +2076,12 @@ struct Engine {
   // the three phases of checking a definition (separate functions, for profiles)
   __attribute__((noinline)) Val* phase_type(Expr t) { return infer(true, groot, 0, t); }
   __attribute__((noinline)) Val* phase_value(Expr v) { return infer(true, groot, 0, v); }
-  __attribute__((noinline)) bool phase_conv(Val* vt, Expr t) { Val* tv; { ECTX(11); tv = eval(groot, t); } return conv_types(0, vt, tv); }
+  __attribute__((noinline)) bool phase_conv(Val* vt, Expr t) { return type_is(0, vt, groot, t, 8); }
 };
 
 Engine* g_engine_nbe = nullptr;   // the main session: declarations that do not compute
 Engine* g_scratch = nullptr;      // declarations that need terms of their own, and those that compute
-size_t g_session_bytes = (size_t)128 << 20;
+size_t g_session_bytes = (size_t)512 << 20;   // values per session of the main engine
 
 } // namespace
 
@@ -1772,7 +2107,37 @@ template <class F> auto kguard(F f) -> decltype(f()) {
 }
 } // namespace
 
-Expr Kernel::whnf(Expr e) { Facade F(*this); return kguard([&] { return F.g.quote(0, F.g.whnf(0, F.g.eval(F.g.groot, e))); }); }
+// A term that is in weak-head normal form as written is returned as it is, so that what the
+// checks on inductive types build from it is the export's own term (they compare the recursors
+// they derive with the exported ones term for term).  Anything else is evaluated and read back,
+// which also normalises below the head; `g_whnf_rewrote` records that this happened.
+bool g_whnf_rewrote = false;
+static bool whnf_as_written(const Environment& env, Expr e) {
+  switch (kind(e)) {
+    case EKind::Pi: case EKind::Sort: case EKind::Lam: case EKind::BVar: return true;
+    case EKind::Lit: return true;
+    case EKind::FVar: return g_lctx.decls[fvar_id(e)].value == NIL;
+    case EKind::App: case EKind::Const: {
+      Expr h = get_app_fn(e);
+      if (is_fvar(h)) return g_lctx.decls[fvar_id(h)].value == NIL;
+      if (is_bvar(h)) return true;
+      if (!is_const(h)) return false;
+      const ConstInfo* c = env.find(const_name(h));
+      if (!c) return true;
+      if (c->kind == CKind::Axiom || c->kind == CKind::Induct || c->kind == CKind::Opaque) return true;
+      if (c->kind == CKind::Ctor) return c->name != N.Nat_succ;   // (Nat.succ of a literal is a literal)
+      return false;
+    }
+    default: return false;
+  }
+}
+Expr Kernel::whnf(Expr e) {
+  if (whnf_as_written(env, e)) return e;
+  Facade F(*this);
+  Expr r = kguard([&] { return F.g.quote(0, F.g.whnf(0, F.g.eval(F.g.groot, e))); });
+  if (r != e) g_whnf_rewrote = true;
+  return r;
+}
 // Head reduction only (beta, let, projection, iota), by the machine: the rest of the term is left
 // as it is, its `let`s included (fix.cpp builds rules from it, and they share through those).
 Expr Kernel::whnf_core(Expr e) {
@@ -1799,6 +2164,7 @@ Expr Kernel::ensure_pi(Expr t, Expr of) {
   return kguard([&] {
     Val* v = F.g.whnf(0, F.g.eval(F.g.groot, t));
     if (v->k != V_PI) fail("function expected: " + expr_str(of).substr(0, 300));
+    g_whnf_rewrote = true;
     return F.g.quote(0, v);
   });
 }
@@ -1870,7 +2236,13 @@ void check_decl(Environment& env, Decl& d) {
     Engine& M = main_engine();
     M.begin(env, &c.lparams, sf, false, g_nbe_budget, g_decl_arena);
     try {
+#ifdef LL_NBE_STATS
+      u64 m0 = q_allmiss;
+#endif
       M.check_const(c, thm, true);
+#ifdef LL_NBE_STATS
+      { u64 m = q_allmiss - m0; int b = 0; while ((1ull << b) <= m && b < 39) b++; q_dn[b]++; q_dm[b] += m; }
+#endif
       M.end();
       s_steps += M.steps; s_accept++;
       { u64 b = 0, x = M.steps; while (x >= 1000 && b < 7) { x /= 10; b++; } s_hist[b]++; }
@@ -1909,12 +2281,8 @@ void check_decl(Environment& env, Decl& d) {
   env.add(std::move(d.consts[0]));
 }
 
-// A session's size follows the export's: about a 44th of the file, between 32 and 128 MB.  A
-// small export does not need long sessions to share its constants, and memory stays low.
-void nbe_size_sessions(size_t export_bytes) {
-  size_t want = export_bytes / 44;
-  g_session_bytes = std::min(std::max(want, (size_t)32 << 20), (size_t)128 << 20);
-}
+// (the session size no longer follows the export's: a small export never fills a session)
+void nbe_size_sessions(size_t) {}
 
 void nbe_between_decls() {
   if (g_engine_nbe && g_engine_nbe->groot && g_engine_nbe->ar.bytes > g_session_bytes) g_engine_nbe->start_session();
@@ -1928,7 +2296,7 @@ void nbe_report() {
     Engine& g = *g_engine_nbe; size_t t = 0;
     auto cap = [&](size_t m, size_t sz) { size_t b = g.c_eval.t ? (m + 1) * sz : 0; t += b; return b >> 20; };
     std::cerr << "nbe tables MB: eval " << cap(g.c_eval.mask, 24) << " app " << cap(g.c_app.mask, 24) << " env " << cap(g.c_env.mask, 24)
-              << " infer " << cap(g.c_infer.mask, 32) << " pos " << cap(g.c_pos.mask, 24) << " neg " << cap(g.c_neg.mask, 24)
+              << " infer " << cap(g.c_infer.mask, 32) << " conv " << cap(g.c_conv.mask, 24)
               << " frame " << cap(g.c_frame.mask, 24) << " vtype " << cap(g.c_vtype.mask, 24) << " head " << cap(g.c_head.mask, 24)
               << " type " << cap(g.c_type.mask, 24) << " unfold " << cap(g.c_unfold.mask, 24)
               << " rule " << (g.c_rule.t ? cap(g.c_rule.mask, 24) : 0) << " bvar " << (g.c_bvar.t ? cap(g.c_bvar.mask, 24) : 0) << " lit " << (g.c_lit.t ? cap(g.c_lit.mask, 24) : 0)
@@ -1946,11 +2314,33 @@ void nbe_report() {
 #ifdef LL_NBE_STATS
   { Engine& g = *g_engine_nbe; auto cap = [](size_t m) { return (m + 1) * 24 >> 20; };
     std::cerr << "table MB: eval " << cap(g.c_eval.mask) << " app " << cap(g.c_app.mask) << " env " << cap(g.c_env.mask) << " infer " << cap(g.c_infer.mask)
-              << " pos " << cap(g.c_pos.mask) << " neg " << cap(g.c_neg.mask) << " vtype " << cap(g.c_vtype.mask) << " frame " << cap(g.c_frame.mask)
+              << " conv " << cap(g.c_conv.mask) << " vtype " << cap(g.c_vtype.mask) << " frame " << cap(g.c_frame.mask)
               << " arena blocks " << g.ar.blocks.size() * 32 << "\n"; }
   std::cerr << "eval misses by origin: other " << g_engine_nbe->ectx_miss[0] << ", infer-arg " << g_engine_nbe->ectx_miss[1] << ", unfold " << g_engine_nbe->ectx_miss[2]
             << ", iota " << g_engine_nbe->ectx_miss[3] << ", const-type " << g_engine_nbe->ectx_miss[4] << ", pi-inst " << g_engine_nbe->ectx_miss[5] << ", decl-type " << g_engine_nbe->ectx_miss[6] << ", lambda-type-inst " << g_engine_nbe->ectx_miss[7] << ", app-domain " << g_engine_nbe->ectx_miss[8] << ", binder-domain " << g_engine_nbe->ectx_miss[9] << ", lam-dom " << g_engine_nbe->ectx_miss[10] << ", decl-conv " << g_engine_nbe->ectx_miss[11] << ", proj " << g_engine_nbe->ectx_miss[12] << ", conv " << g_engine_nbe->ectx_miss[13] << ", infer-proj " << g_engine_nbe->ectx_miss[14] << "\n";
 #endif
+#ifdef LL_NBE_STATS
+  { const char* on[] = {"none","app-arg","app-arg-pinf","let","K","eta-struct","unit-like","proof-irrel","decl","9","10","11","12","13","14","other"};
+    std::cerr << "conversion by origin (top calls / not identical / nested conv / eval misses / steps):\n";
+    for (int i = 0; i < 16; i++) if (q_top[i] || q_conv[i] || q_evalmiss[i]) std::cerr << "  " << on[i] << ": " << q_top[i] << " / " << q_top_ne[i] << " / " << q_conv[i] << " / " << q_evalmiss[i] << " / " << q_step[i] << "\n";
+    const char* kn[] = {"neu","lam","pi","sort","nat","str"};
+    std::cerr << "conv by kinds:"; for (int i = 0; i < 6; i++) for (int j = 0; j < 6; j++) if (q_kind[i][j]) std::cerr << " " << kn[i] << "~" << kn[j] << " " << q_kind[i][j]; std::cerr << "\n";
+    const char* rn[] = {"pi~pi","lam~lam","same-closure","rigid same head","rigid spine ok","to delta","to cold","delta same head","delta probe ok","delta proof-irrel","delta unfold","delta spine after","delta to cold"};
+    std::cerr << "pi~pi: plain/plain " << q_pi[0] << ", pinf/plain " << q_pi[1] << ", plain/pinf " << q_pi[2] << ", pinf/pinf " << q_pi[3] << "; same body term " << q_pi[4] << ", and same domain " << q_pi[5] << "; lam~lam same body " << q_pi[6] << ", and same domain term " << q_pi[7] << "\n";
+    { std::vector<std::pair<u64, u64>> v; for (auto& kv : q_pair) v.push_back({kv.second, kv.first}); std::sort(v.rbegin(), v.rend());
+      auto nm = [&](u32 h) { const char* hk[] = {"bvar","axiom","ctor","induct","rec","quot","def","fvar"}; if (h >= 0xF0000000u) return std::string("<") + kn[h & 7] + ">"; u32 k = h >> 28; if (k == 0 || k == 7) return std::string("<") + hk[k] + ">"; return name_str(h & 0x0fffffff); };
+      std::cerr << "delta-unfold pairs (top 60 of " << v.size() << "):\n"; for (size_t i = 0; i < v.size() && i < 60; i++) std::cerr << "  " << v[i].first << "  " << nm((u32)(v[i].second >> 32)) << "  ~  " << nm((u32)v[i].second) << "\n"; }
+    std::cerr << "top-level non-identical conversions by eval misses (bucket <2^b: count, misses, steps):\n";
+    for (int b = 0; b < 40; b++) if (q_hn[b]) std::cerr << "  <2^" << b << ": " << q_hn[b] << ", " << q_hm[b] << ", " << q_hs[b] << "\n";
+    std::cerr << "declarations by eval misses (bucket <2^b: count, misses):\n";
+    for (int b = 0; b < 40; b++) if (q_dn[b]) std::cerr << "  <2^" << b << ": " << q_dn[b] << ", " << q_dm[b] << "\n";
+    std::cerr << "unfoldings: " << q_unfold_all << ", of projection functions " << q_unfold_projfn << ", of abbreviations " << q_unfold_abbrev << "\n";
+    std::cerr << "conv resolution:"; for (int i = 0; i < 13; i++) std::cerr << " " << rn[i] << " " << q_res[i] << ","; std::cerr << "\n"; }
+#endif
+#ifdef LL_NBE_STATS
+  std::cerr << "hash maps: " << pm_ops << " find/slot operations, " << pm_probes << " probes\n";
+#endif
+  std::cerr << "type matches: " << k_match << " tried, " << k_match_ok << " matched, " << k_match_nodes << " nodes visited\n";
   std::cerr << "nbe caches (calls/hits): eval " << k_eval << "/" << k_eval_hit << ", app " << k_app << "/" << k_app_hit
             << ", env " << k_env << "/" << k_env_hit << ", infer " << k_infer << "/" << k_infer_hit << ", conv " << k_conv << "/" << k_conv_hit
             << ", vtype " << k_vtype << "/" << k_vtype_hit << "; eval at root " << k_eval_root << ", infer at root " << k_infer_root << ", const evals " << k_const << ", eval misses a pruned key would hit " << k_prune_would_hit << "; reduction steps " << k_step << ", proof-irrelevance tests " << k_pirr << " (" << k_pirr_static << " decided statically)" << "\n";

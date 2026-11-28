@@ -243,6 +243,20 @@ Expr NestedElim::restore_sub(Expr t, const std::map<Name, Name>& aux_rec) {
 
 // ---------------------------------------------------------------- the block checker
 
+// Lean's kernel strips the type annotations `outParam`, `semiOutParam`, `optParam` and `autoParam` from the type
+// of every local it introduces while checking an inductive block and building its recursors
+// (`consume_type_annotations`), so the recursors it derives are written without them.
+static Expr consume_type_annotations(Expr e) {
+  static const Name n_out = mk_name("outParam"), n_semi = mk_name("semiOutParam"), n_opt = mk_name("optParam"), n_auto = mk_name("autoParam");
+  while (true) {
+    if (is_app(e) && is_const(app_fn(e)) && (const_name(app_fn(e)) == n_out || const_name(app_fn(e)) == n_semi)) { e = app_arg(e); continue; }
+    if (is_app(e) && is_app(app_fn(e)) && is_const(app_fn(app_fn(e))) &&
+        (const_name(app_fn(app_fn(e))) == n_opt || const_name(app_fn(app_fn(e))) == n_auto)) { e = app_arg(app_fn(e)); continue; }
+    return e;
+  }
+}
+static Expr push_local(Name n, Expr type, BInfo bi) { return g_lctx.push(n, consume_type_annotations(type), bi); }
+
 struct RecInfo { Expr motive; std::vector<Expr> minors; std::vector<Expr> indices; Expr major; };
 
 struct AddInductive {
@@ -294,7 +308,7 @@ struct AddInductive {
         else if (!tc.is_def_eq(binding_dom(t), g_lctx.get(params[p]).type)) fail("parameters of all inductive datatypes must match");
         t = tc.whnf(instantiate1(binding_body(t), params[p]));
       }
-      while (is_pi(t)) { Expr fv = g_lctx.push(binding_name(t), binding_dom(t), binding_info(t)); t = tc.whnf(instantiate1(binding_body(t), fv)); nidx++; }
+      while (is_pi(t)) { Expr fv = push_local(binding_name(t), binding_dom(t), binding_info(t)); t = tc.whnf(instantiate1(binding_body(t), fv)); nidx++; }
       Level rl = sort_level(tc.ensure_sort(t, t));
       if (i == 0) { result_level = rl; is_not_zero = is_never_zero(rl); }
       else if (!is_equivalent(rl, result_level)) fail("mutually inductive types must live in the same universe");
@@ -309,7 +323,7 @@ struct AddInductive {
       if (is_pi(t)) {
         if (has_ind_occ(binding_dom(t)))
           fail("arg #" + std::to_string(idx + 1) + " of '" + name_str(ctor) + "' has a non positive occurrence of the datatypes being declared");
-        Expr fv = g_lctx.push(binding_name(t), binding_dom(t), binding_info(t));
+        Expr fv = push_local(binding_name(t), binding_dom(t), binding_info(t));
         t = instantiate1(binding_body(t), fv);
       } else {
         if (valid_ind_app(t) < 0)
@@ -339,7 +353,7 @@ struct AddInductive {
             if (!(is_geq(result_level, sort_level(s)) || is_always_zero(result_level)))
               fail("universe level of type_of(arg #" + std::to_string(k + 1) + ") of '" + name_str(c.name) + "' is too big for the corresponding inductive datatype");
             if (!is_unsafe) check_positivity(binding_dom(t), c.name, k);
-            Expr fv = g_lctx.push(binding_name(t), binding_dom(t), binding_info(t));
+            Expr fv = push_local(binding_name(t), binding_dom(t), binding_info(t));
             t = instantiate1(binding_body(t), fv);
           }
           k++;
@@ -367,7 +381,7 @@ struct AddInductive {
     Expr t = types[0].ctors[0].type;
     std::vector<Expr> to_check; unsigned i = 0;
     while (is_pi(t)) {
-      Expr fv = g_lctx.push(binding_name(t), binding_dom(t), binding_info(t));
+      Expr fv = push_local(binding_name(t), binding_dom(t), binding_info(t));
       if (i >= nparams && !is_always_zero(sort_level(tc.ensure_type(binding_dom(t))))) to_check.push_back(fv);
       t = instantiate1(binding_body(t), fv); i++;
     }
@@ -388,7 +402,7 @@ struct AddInductive {
     for (unsigned fuel = 0; fuel < 100000; fuel++) {
       t = tc.whnf(t);
       if (!is_pi(t)) { if (head) *head = t; return valid_ind_app(t); }
-      Expr fv = g_lctx.push(binding_name(t), binding_dom(t), binding_info(t));
+      Expr fv = push_local(binding_name(t), binding_dom(t), binding_info(t));
       if (xs) xs->push_back(fv);
       t = instantiate1(binding_body(t), fv);
     }
@@ -407,13 +421,13 @@ struct AddInductive {
       unsigned i = 0;
       while (is_pi(t)) {
         if (i < nparams) { t = tc.whnf(instantiate1(binding_body(t), params[i])); i++; }
-        else { Expr fv = g_lctx.push(binding_name(t), binding_dom(t), binding_info(t)); ri.indices.push_back(fv); t = tc.whnf(instantiate1(binding_body(t), fv)); }
+        else { Expr fv = push_local(binding_name(t), binding_dom(t), binding_info(t)); ri.indices.push_back(fv); t = tc.whnf(instantiate1(binding_body(t), fv)); }
       }
       Expr tTy = mk_apps(mk_apps(ind_consts[d], params), ri.indices);
-      ri.major = g_lctx.push(N.t, tTy, BInfo::Default);
+      ri.major = push_local(N.t, tTy, BInfo::Default);
       Expr motiveTy = g_lctx.mk_pi(ri.indices, g_lctx.mk_pi({ri.major}, mk_sort(elim_level)));
       Name mname = types.size() > 1 ? append_index_after(N.motive, (unsigned)d + 1) : N.motive;
-      ri.motive = g_lctx.push(mname, motiveTy, BInfo::Default);
+      ri.motive = push_local(mname, motiveTy, BInfo::Default);
       recs.push_back(ri);
     }
     for (size_t d = 0; d < types.size(); d++) motives.push_back(recs[d].motive);
@@ -424,7 +438,7 @@ struct AddInductive {
         while (is_pi(t)) {
           if (i < nparams) { t = instantiate1(binding_body(t), params[i]); }
           else {
-            Expr fv = g_lctx.push(binding_name(t), binding_dom(t), binding_info(t));
+            Expr fv = push_local(binding_name(t), binding_dom(t), binding_info(t));
             bu.push_back(fv);
             if (rec_arg_type(binding_dom(t)) >= 0) u.push_back(fv);
             t = instantiate1(binding_body(t), fv);
@@ -444,11 +458,11 @@ struct AddInductive {
           Expr viTy = g_lctx.mk_pi(xs, mk_app(mk_apps_range(recs[j].motive, uargs, nparams, uargs.size()), mk_apps(ui, xs)));
           const NameNode un = (*g_names)[g_lctx.get(ui).name];
           Name vname = g_names->mk_str(un.parent, std::string(un.str) + "_ih");
-          v.push_back(g_lctx.push(vname, viTy, BInfo::Default));
+          v.push_back(push_local(vname, viTy, BInfo::Default));
         }
         Expr minorTy = g_lctx.mk_pi(bu, g_lctx.mk_pi(v, motive_app));
         Name mn = replace_prefix(c.name, types[d].name, 0);
-        recs[d].minors.push_back(g_lctx.push(mn, minorTy, BInfo::Default));
+        recs[d].minors.push_back(push_local(mn, minorTy, BInfo::Default));
       }
     }
     for (size_t d = 0; d < types.size(); d++) for (Expr m : recs[d].minors) minors.push_back(m);
@@ -477,7 +491,7 @@ struct AddInductive {
       while (is_pi(t)) {
         if (i < nparams) { t = instantiate1(binding_body(t), params[i]); }
         else {
-          Expr fv = g_lctx.push(binding_name(t), binding_dom(t), binding_info(t));
+          Expr fv = push_local(binding_name(t), binding_dom(t), binding_info(t));
           bu.push_back(fv);
           if (rec_arg_type(binding_dom(t)) >= 0) u.push_back(fv);
           t = instantiate1(binding_body(t), fv);
@@ -504,7 +518,19 @@ struct AddInductive {
 
 } // namespace
 
+extern bool g_whnf_rewrote;
+// Where deriving the recursors had to reduce a term (a type that is a Pi only after unfolding),
+// the derived terms were read back from values and need not be written as Lean writes them:
+// the exported term is then type checked and compared up to definitional equality instead.
+static bool same_by_conversion(Environment& env, const std::vector<Name>& lps, Safety sf, Expr exported, Expr derived, bool is_type) {
+  if (has_fvar(exported)) return false;
+  Kernel tc(env, lps, sf);
+  Expr t = tc.check_type(exported);
+  if (is_type) tc.ensure_sort(t, exported);
+  return tc.is_def_eq(exported, derived);
+}
 void add_inductive_decl(Environment& env, const Decl& d, bool /*trust*/) {
+  g_whnf_rewrote = false;
   for (auto& c : d.consts) if (env.contains(c.name)) fail("constant already declared: " + name_str(c.name));
   bool is_unsafe = d.consts[0].is_unsafe;
   // unsafe-ness is a property of the whole block: types, constructors and recursors must agree
@@ -552,7 +578,7 @@ void add_inductive_decl(Environment& env, const Decl& d, bool /*trust*/) {
       Expr t = orig[0].type;
       for (u32 p = 0; p < nparams; p++) {
         if (!is_pi(t)) fail("invalid inductive datatype declaration, incorrect number of parameters");
-        Expr fv = g_lctx.push(binding_name(t), instantiate_rev(binding_dom(t), params.size(), params.data()), binding_info(t));
+        Expr fv = push_local(binding_name(t), instantiate_rev(binding_dom(t), params.size(), params.data()), binding_info(t));
         params.push_back(fv); t = binding_body(t);
       }
     }
@@ -616,6 +642,7 @@ void add_inductive_decl(Environment& env, const Decl& d, bool /*trust*/) {
     if (exp_main->lparams.size() == lparams.size() + 1) elim_name = exp_main->lparams[0];
     else if (exp_main->lparams.size() != lparams.size()) fail("recursor '" + name_str(main_rec) + "' has an unexpected number of universe parameters");
     ai.mk_rec_infos(elim_name);
+    if (elim_name == NIL && ai.large_eliminator()) fail("recursor '" + name_str(main_rec) + "' lacks the universe parameter it eliminates into");
     if (is_param(ai.elim_level)) {
       // the kernel picks `u`, or `u_1`, `u_2`, ... not among lparams
       Name want = N.u; unsigned i = 1;
@@ -685,9 +712,10 @@ void add_inductive_decl(Environment& env, const Decl& d, bool /*trust*/) {
       if (ec->all != dc.all) fail("recursor '" + name_str(dc.name) + "': 'all' differs");
       if (ec->rules.size() != dc.rules.size()) fail("recursor '" + name_str(dc.name) + "': rule count differs");
       if (has_fvar(ec->type)) fail("recursor '" + name_str(dc.name) + "': its type has free variables");
-      Kernel tc(env, dc.lparams, sf);
-      tc.ensure_sort(tc.check_type(ec->type), ec->type);
-      if (ec->type != dc.type && !tc.is_def_eq(ec->type, dc.type)) fail("recursor '" + name_str(dc.name) + "': exported type differs from the derived type\n  exported: " + expr_str(ec->type) + "\n  derived:  " + expr_str(dc.type));
+      // The exported recursor must be the derived one, term for term (terms are identified up
+      // to binder names): Lean's replay compares them with `==`, so a type or a rule that is
+      // merely convertible to the derived one -- a beta-redex, another proof -- is rejected.
+      if (ec->type != expand_closures(dc.type) && !(g_whnf_rewrote && same_by_conversion(env, dc.lparams, sf, ec->type, dc.type, true))) fail("recursor '" + name_str(dc.name) + "': exported type differs from the derived type\n  exported: " + expr_str(ec->type) + "\n  derived:  " + expr_str(dc.type));
       exported.push_back(ec);
     }
     auto with_major = [](ConstInfo c) {
@@ -699,14 +727,10 @@ void add_inductive_decl(Environment& env, const Decl& d, bool /*trust*/) {
     for (const ConstInfo* ec : exported) { ConstInfo c = with_major(*ec); c.rules.clear(); env.add(c); }
     for (size_t i = 0; i < derived.size(); i++) {
       const ConstInfo& dc = derived[i]; const ConstInfo* ec = exported[i];
-      Kernel tc(env, dc.lparams, sf);
       for (size_t r = 0; r < dc.rules.size(); r++) {
         if (ec->rules[r].ctor != dc.rules[r].ctor || ec->rules[r].nfields != dc.rules[r].nfields)
           fail("recursor '" + name_str(dc.name) + "': rule " + std::to_string(r) + " constructor/field data differs");
-        if (ec->rules[r].rhs == dc.rules[r].rhs) continue;
-        if (has_fvar(ec->rules[r].rhs)) fail("recursor '" + name_str(dc.name) + "': a rule has free variables");
-        tc.check_type(ec->rules[r].rhs);
-        if (!tc.is_def_eq(ec->rules[r].rhs, dc.rules[r].rhs))
+        if (ec->rules[r].rhs != expand_closures(dc.rules[r].rhs) && !(g_whnf_rewrote && same_by_conversion(env, dc.lparams, sf, ec->rules[r].rhs, dc.rules[r].rhs, false)))
           fail("recursor '" + name_str(dc.name) + "': rule for '" + name_str(dc.rules[r].ctor) + "' differs from the derived rule");
       }
     }

@@ -4,3 +4,5 @@ build-*/
 gmon.out
 third_party/
 tests/exports/init.ndjson
+__pycache__/
+.lake/

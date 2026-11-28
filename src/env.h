@@ -35,6 +35,8 @@ struct ConstInfo {
   std::vector<RecRule> rules;
   QuotKind quot_kind = QuotKind::Type;
   mutable int fix_idx = -1;   // fix.cpp: index of the definition's fixpoint-rule slot, -1 unknown
+  // nbe.cpp: a projection function (fun params self => self.i): 0 unknown, 1 no, 2 yes
+  mutable u8 projfn = 0; mutable u32 proj_nparams = 0, proj_field = 0; mutable Name proj_struct = 0;
 
   bool has_value() const { return kind == CKind::Def || kind == CKind::Thm || kind == CKind::Opaque; }
   // Constants the kernel may delta-unfold: definitions and theorems (not opaque).
