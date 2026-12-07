@@ -739,16 +739,76 @@ void add_inductive_decl(Environment& env, const Decl& d, bool /*trust*/) {
   } catch (...) { env.rollback(mark); throw; }
 }
 
-// Quotient declarations: verify the four constants have exactly the expected types.
-void add_quot_decl(Environment& env, const Decl& d) {
-  const ConstInfo& c = d.consts[0];
-  if (env.contains(c.name)) fail("constant already declared: " + name_str(c.name));
+// Recompute derived inductive metadata (`is_rec` and `nindices`) when an inductive block is
+// added unchecked in `--jobs > 1` / `--shard` mode so workers never rely on forged export flags.
+void normalize_unchecked_inductive(const Environment& env, std::vector<ConstInfo>& consts,
+                                   size_t ntypes, size_t nctors, u32 nparams) {
+  if (ntypes == 0 || ntypes > consts.size() || ntypes + nctors > consts.size()) return;
+  std::vector<Name> block_names;
+  block_names.reserve(ntypes);
+  for (size_t i = 0; i < ntypes; i++) block_names.push_back(consts[i].name);
+
+  bool is_rec = false;
+  for (size_t q = ntypes; q < ntypes + nctors && !is_rec; q++) {
+    Expr x = consts[q].type;
+    while (is_pi(x)) {
+      if (occurs_any(block_names, binding_dom(x))) { is_rec = true; break; }
+      x = binding_body(x);
+    }
+  }
+
+  for (size_t i = 0; i < ntypes; i++) {
+    consts[i].is_rec = is_rec;
+    Expr t = consts[i].type;
+    if (has_loose_bvars(t) || has_fvar(t)) continue;
+    try {
+      size_t lctx0 = g_lctx.decls.size();
+      Kernel tc(env, consts[i].lparams);
+      std::vector<Expr> args;
+      bool ok = true;
+      auto whnf_or_raw = [&](Expr e) -> Expr {
+        if (is_pi(e) || is_sort(e)) return e;
+        return tc.whnf(e);
+      };
+      for (u32 p = 0; p < nparams; p++) {
+        t = whnf_or_raw(t);
+        if (!is_pi(t)) { ok = false; break; }
+        Expr dom = p == 0 ? binding_dom(t) : instantiate_rev(binding_dom(t), args.size(), args.data());
+        args.push_back(g_lctx.push(binding_name(t), dom, binding_info(t)));
+        t = binding_body(t);
+      }
+      if (ok) {
+        t = instantiate_rev(t, args.size(), args.data());
+        u32 nidx = 0;
+        for (unsigned fuel = 0; fuel < 1024; fuel++) {
+          t = whnf_or_raw(t);
+          if (!is_pi(t)) break;
+          Expr fv = g_lctx.push(binding_name(t), binding_dom(t), binding_info(t));
+          t = instantiate1(binding_body(t), fv);
+          nidx++;
+        }
+        consts[i].nindices = nidx;
+      }
+      g_lctx.truncate(lctx0);
+    } catch (...) {
+      g_lctx.truncate(0);
+    }
+  }
+}
+
+void quot_builtin(QuotKind qk, Expr& expected, std::vector<Name>& lps) {
+  static bool init[4] = {false, false, false, false};
+  static Expr cached_ty[4] = {NIL, NIL, NIL, NIL};
+  static std::vector<Name> cached_lps[4];
+  size_t idx = (size_t)qk;
+  if (init[idx]) { expected = cached_ty[idx]; lps = cached_lps[idx]; return; }
+
   Level u = mk_param(N.u), v = mk_param(N.v);
   auto Sort = [](Level l) { return mk_sort(l); };
-  Expr expected = NIL; std::vector<Name> lps;
+  expected = NIL;
   // α → α → Prop, under a context where α is bvar 0
   Expr relTy = mk_pi(N.anonymous, mk_bvar(0), mk_pi(N.anonymous, mk_bvar(1), Sort(LZERO), BInfo::Default), BInfo::Default);
-  switch (c.quot_kind) {
+  switch (qk) {
     case QuotKind::Type:
       lps = {N.u};
       expected = mk_pi(mk_name("α"), Sort(u), mk_pi(mk_name("r"), relTy, Sort(u), BInfo::Default), BInfo::Implicit);
@@ -792,16 +852,31 @@ void add_quot_decl(Environment& env, const Decl& d) {
       break;
     }
   }
+  cached_ty[idx] = expected;
+  cached_lps[idx] = lps;
+  init[idx] = true;
+}
+
+// Quotient declarations: verify the four constants have exactly the expected types.
+void add_quot_decl(Environment& env, const Decl& d) {
+  const ConstInfo& c = d.consts[0];
+  Name expected_name = c.quot_kind == QuotKind::Type ? N.Quot
+                     : c.quot_kind == QuotKind::Ctor ? N.Quot_mk
+                     : c.quot_kind == QuotKind::Lift ? N.Quot_lift : N.Quot_ind;
+  if (c.name != expected_name) fail("unexpected Quot constant name '" + name_str(c.name) + "'");
+  if (env.contains(c.name)) fail("constant already declared: " + name_str(c.name));
+  Expr expected = NIL; std::vector<Name> lps;
+  quot_builtin(c.quot_kind, expected, lps);
   if (c.quot_kind == QuotKind::Type) {
     const ConstInfo& eq = env.get(N.Eq);
     if (eq.kind != CKind::Induct || eq.lparams.size() != 1 || eq.ctors.size() != 1) fail("Quot: 'Eq' has an unexpected shape");
     // Eq.{u} : {α : Sort u} → α → α → Prop, and Eq.refl : ∀ {α} (a : α), Eq a a
     Level eu = mk_param(eq.lparams[0]);
-    Expr eqTy = mk_pi(mk_name("α"), Sort(eu), mk_pi(N.anonymous, mk_bvar(0), mk_pi(N.anonymous, mk_bvar(1), Sort(LZERO), BInfo::Default), BInfo::Default), BInfo::Implicit);
+    Expr eqTy = mk_pi(mk_name("α"), mk_sort(eu), mk_pi(N.anonymous, mk_bvar(0), mk_pi(N.anonymous, mk_bvar(1), mk_sort(LZERO), BInfo::Default), BInfo::Default), BInfo::Implicit);
     Kernel tc0(env, eq.lparams);
     if (!tc0.is_def_eq(eqTy, eq.type)) fail("Quot: 'Eq' has an unexpected type");
     const ConstInfo& rf = env.get(eq.ctors[0]);
-    Expr reflTy = mk_pi(mk_name("α"), Sort(eu), mk_pi(mk_name("a"), mk_bvar(0),
+    Expr reflTy = mk_pi(mk_name("α"), mk_sort(eu), mk_pi(mk_name("a"), mk_bvar(0),
                     mk_app(mk_app(mk_app(mk_const(N.Eq, g_levels->mk_list({eu})), mk_bvar(1)), mk_bvar(0)), mk_bvar(0)), BInfo::Default), BInfo::Implicit);
     Kernel tc1(env, rf.lparams);
     if (rf.lparams.size() != 1 || !tc1.is_def_eq(reflTy, rf.type)) fail("Quot: 'Eq.refl' has an unexpected type");
