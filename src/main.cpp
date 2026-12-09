@@ -102,8 +102,13 @@ static void add_unchecked(Environment& env, const Decl& d) {
       while (is_pi(t)) { if (idx == c.rec_major_idx()) { Expr I = get_app_fn(binding_dom(t)); if (is_const(I)) c.major_induct = const_name(I); } t = binding_body(t); idx++; }
     }
     if (c.kind == CKind::Quot) {
-      quot_builtin(c.quot_kind, c.type, c.lparams);
-      if (c.quot_kind == QuotKind::Ind && c.name == N.Quot_ind) env.quot_init = true;
+      Name expected_name = c.quot_kind == QuotKind::Type ? N.Quot
+                         : c.quot_kind == QuotKind::Ctor ? N.Quot_mk
+                         : c.quot_kind == QuotKind::Lift ? N.Quot_lift : N.Quot_ind;
+      if (c.name == expected_name) {
+        quot_builtin(c.quot_kind, c.type, c.lparams);
+        if (c.quot_kind == QuotKind::Ind) env.quot_init = true;
+      }
     }
     env.add(std::move(c));
   }
@@ -142,13 +147,13 @@ static bool check_topological_order(const ExportFile& ef) {
   // them while it runs, except where the kernel allows it (an inductive block, an unsafe or
   // partial definition).
   const u32 n = (u32)g_exprs->size();
+  auto intro_of = [&](Name cn) -> u32 { return cn < intro.size() ? intro[cn] : 0; };
   std::vector<u32> latest(n, 0);
   for (u32 e = 0; e < n; e++) {
     const ExprNode& nd = raw(e);
     u32 v = 0;
     auto child = [&](u32 c) -> bool { if (c >= e) return false; v = std::max(v, latest[c]); return true; };
     bool ok = true;
-    auto intro_of = [&](Name cn) -> u32 { return cn < intro.size() ? intro[cn] : 0; };
     switch (nd.kind) {
       case EKind::Const: v = intro_of(nd.name); break;
       case EKind::App: case EKind::Lam: case EKind::Pi: ok = child(nd.a) && child(nd.b); break;
@@ -181,7 +186,14 @@ static bool check_topological_order(const ExportFile& ef) {
           case EKind::App: case EKind::Lam: case EKind::Pi: todo.push_back(nd.a); todo.push_back(nd.b); break;
           case EKind::Let: todo.push_back(nd.a); todo.push_back(nd.b); todo.push_back(nd.c); break;
           case EKind::Proj: if (intro_of(nd.name) == worst) bad = nd.name; else todo.push_back(nd.b); break;
-          case EKind::Lit: bad = nd.b == (u32)LitKind::Nat ? N.Nat : N.String; break;
+          case EKind::Lit:
+            if (nd.b == (u32)LitKind::Nat) bad = N.Nat;
+            else {
+              for (Name nm : {N.String, N.Char_ofNat, N.String_ofList}) {
+                if (intro_of(nm) == worst) { bad = nm; break; }
+              }
+            }
+            break;
           default: break;
         }
       }

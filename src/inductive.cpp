@@ -752,7 +752,7 @@ void normalize_unchecked_inductive(const Environment& env, std::vector<ConstInfo
   for (size_t q = ntypes; q < ntypes + nctors && !is_rec; q++) {
     Expr x = consts[q].type;
     while (is_pi(x)) {
-      if (occurs_any(block_names, binding_dom(x))) { is_rec = true; break; }
+      if (occurs_any(block_names, consume_type_annotations(binding_dom(x)))) { is_rec = true; break; }
       x = binding_body(x);
     }
   }
