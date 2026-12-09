@@ -91,6 +91,8 @@ struct MachineCtx {
 void check_decl(Environment& env, Decl& d);   // moves the checked constants into env
 void add_inductive_decl(Environment& env, const Decl& d, bool trust);
 void add_quot_decl(Environment& env, const Decl& d);
+void quot_builtin(QuotKind qk, Expr& expected, std::vector<Name>& lps);
+void normalize_unchecked_inductive(const Environment& env, std::vector<ConstInfo>& consts, size_t ntypes, size_t nctors, u32 nparams);
 void kernel_env_rolled_back();   // after Environment::rollback while a declaration is being checked
 
 } // namespace ll

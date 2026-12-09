@@ -89,16 +89,28 @@ struct WorkerResult {
 // single process is protected by construction, because a later constant is simply not there
 // yet.  Workers are not, so the order is verified once, up front: every constant a declaration
 // mentions must be introduced by an earlier declaration, or by that same declaration.
-// Add a declaration's constants without checking them (the loader's data, plus the two fields
-// the checker derives on the way in).
+// Add a declaration's constants without checking them (recomputing derived Quot and inductive
+// metadata so parallel/sharded workers never rely on forged metadata from the export).
 static void add_unchecked(Environment& env, const Decl& d) {
-  for (auto c : d.consts) {
+  std::vector<ConstInfo> consts = d.consts;
+  if (d.kind == Decl::Inductive) {
+    normalize_unchecked_inductive(env, consts, d.ntypes, d.nctors, d.nparams);
+  }
+  for (auto& c : consts) {
     if (c.kind == CKind::Rec) {
       Expr t = c.type; u32 idx = 0;
       while (is_pi(t)) { if (idx == c.rec_major_idx()) { Expr I = get_app_fn(binding_dom(t)); if (is_const(I)) c.major_induct = const_name(I); } t = binding_body(t); idx++; }
     }
-    if (c.kind == CKind::Quot && c.quot_kind == QuotKind::Ind) env.quot_init = true;
-    env.add(c);
+    if (c.kind == CKind::Quot) {
+      Name expected_name = c.quot_kind == QuotKind::Type ? N.Quot
+                         : c.quot_kind == QuotKind::Ctor ? N.Quot_mk
+                         : c.quot_kind == QuotKind::Lift ? N.Quot_lift : N.Quot_ind;
+      if (c.name == expected_name) {
+        quot_builtin(c.quot_kind, c.type, c.lparams);
+        if (c.quot_kind == QuotKind::Ind) env.quot_init = true;
+      }
+    }
+    env.add(std::move(c));
   }
 }
 
@@ -135,6 +147,7 @@ static bool check_topological_order(const ExportFile& ef) {
   // them while it runs, except where the kernel allows it (an inductive block, an unsafe or
   // partial definition).
   const u32 n = (u32)g_exprs->size();
+  auto intro_of = [&](Name cn) -> u32 { return cn < intro.size() ? intro[cn] : 0; };
   std::vector<u32> latest(n, 0);
   for (u32 e = 0; e < n; e++) {
     const ExprNode& nd = raw(e);
@@ -142,10 +155,14 @@ static bool check_topological_order(const ExportFile& ef) {
     auto child = [&](u32 c) -> bool { if (c >= e) return false; v = std::max(v, latest[c]); return true; };
     bool ok = true;
     switch (nd.kind) {
-      case EKind::Const: v = nd.name < intro.size() ? intro[nd.name] : 0; break;
+      case EKind::Const: v = intro_of(nd.name); break;
       case EKind::App: case EKind::Lam: case EKind::Pi: ok = child(nd.a) && child(nd.b); break;
       case EKind::Let: ok = child(nd.a) && child(nd.b) && child(nd.c); break;
-      case EKind::Proj: ok = child(nd.b); break;
+      case EKind::Proj: v = intro_of(nd.name); ok = child(nd.b); break;
+      case EKind::Lit:
+        if (nd.b == (u32)LitKind::Nat) v = intro_of(N.Nat);
+        else v = std::max({intro_of(N.String), intro_of(N.Char_ofNat), intro_of(N.String_ofList)});
+        break;
       default: break;
     }
     if (!ok) fail("declaration order: a term refers to a later term");   // not possible for a loaded export
@@ -168,7 +185,15 @@ static bool check_topological_order(const ExportFile& ef) {
           case EKind::Const: bad = nd.name; break;
           case EKind::App: case EKind::Lam: case EKind::Pi: todo.push_back(nd.a); todo.push_back(nd.b); break;
           case EKind::Let: todo.push_back(nd.a); todo.push_back(nd.b); todo.push_back(nd.c); break;
-          case EKind::Proj: todo.push_back(nd.b); break;
+          case EKind::Proj: if (intro_of(nd.name) == worst) bad = nd.name; else todo.push_back(nd.b); break;
+          case EKind::Lit:
+            if (nd.b == (u32)LitKind::Nat) bad = N.Nat;
+            else {
+              for (Name nm : {N.String, N.Char_ofNat, N.String_ofList}) {
+                if (intro_of(nm) == worst) { bad = nm; break; }
+              }
+            }
+            break;
           default: break;
         }
       }
@@ -193,7 +218,10 @@ static int run(const Options& opt) {
   std::cerr << "loaded " << ef.decls.size() << " declarations, " << ef.nexprs << " exprs (" << g_exprs->size()
             << " unique), " << ef.nnames << " names in " << (t1 - t0) << "s\n";
   kam_init();
-  g_exprs->freeze();
+  for (QuotKind qk : {QuotKind::Type, QuotKind::Ctor, QuotKind::Lift, QuotKind::Ind}) {
+    Expr tmp_e; std::vector<Name> tmp_lps;
+    quot_builtin(qk, tmp_e, tmp_lps);
+  }
   if (!opt.print.empty()) {
     for (const Decl& d : ef.decls) for (const ConstInfo& c : d.consts) for (auto& want : opt.print) if (name_str(c.name) == want) {
       std::cerr << "== " << want << " : " << expr_str(c.type) << "\n";
@@ -221,14 +249,14 @@ static int run(const Options& opt) {
     if (cm == MAP_FAILED || rm == MAP_FAILED) { std::cerr << "error: cannot map shared memory for --jobs\n"; return 1; }
     memset(cm, 0, claim_bytes); memset(rm, 0, sizeof(WorkerResult) * opt.jobs);
     g_shared = (Shared*)cm; g_results = (WorkerResult*)rm;
-    // Build the environment once, here, so the workers inherit it instead of each walking the
-    // whole declaration list to rebuild it -- that walk does not shrink as workers are added.
-    // Checking a declaration against an environment that also holds the later ones is sound
-    // because the order was just verified: nothing cites a constant introduced after it.
+    // Build the environment once, before freezing g_exprs, so the normalized Quot/Induct terms
+    // live in the permanent tier across per-declaration reclaims in the workers.
     double tb = now();
     size_t nconsts = 0; for (const Decl& d : ef.decls) nconsts += d.consts.size();
     env.consts.reserve(nconsts * 2 + 1024);   // no reallocation in a worker: it would copy the lot
     for (const Decl& d : ef.decls) add_unchecked(env, d);
+    kernel_env_rolled_back();
+    g_exprs->freeze();
     prebuilt = true;
     std::cerr << "environment built in " << (now() - tb) << "s; checking with " << opt.jobs
               << " worker processes\n";
@@ -244,7 +272,6 @@ static int run(const Options& opt) {
       WorkerResult tot{}; bool died = false;
       for (size_t k = 0; k < kids.size(); k++) {
         int wst = 0; waitpid(kids[k], &wst, 0);
-        if (WIFEXITED(wst) && WEXITSTATUS(wst) == 1) died = died;   // a rejection, reported below
         if (!WIFEXITED(wst) || WEXITSTATUS(wst) > 1) {
           std::cerr << "FAIL worker " << k << " died ("
                     << (WIFSIGNALED(wst) ? "signal " + std::to_string(WTERMSIG(wst))
@@ -265,6 +292,8 @@ static int run(const Options& opt) {
                 << " MB in one worker\n";
       return (died || tot.failed) ? 1 : 0;
     }
+  } else {
+    g_exprs->freeze();
   }
 
   size_t ok = 0, failed = 0, unchecked = 0;

@@ -1854,10 +1854,28 @@ struct Engine {
         }
         return const_type(n.name, ls);
       }
-      case EKind::Lit:
-        if (n.b == (u32)LitKind::Nat) { if (!E->find(N.Nat)) nfail("no Nat"); return const_head(N.Nat, 0); }
-        if (!E->find(N.String) || !E->find(N.Char_ofNat) || !E->find(N.String_ofList)) nfail("no String");
+      case EKind::Lit: {
+        auto check_lit_const = [&](Name cname, const char* missing) {
+          const ConstInfo* c = E->find(cname);
+          if (!c) nfail(missing);
+          if (chk) {
+            if (c->is_unsafe && safety != Safety::Unsafe) nfail("invalid declaration, it uses an unsafe declaration");
+            if (c->kind == CKind::Def && c->safety == Safety::Partial && safety == Safety::Safe)
+              nfail("invalid declaration, a safe declaration must not use a partial declaration");
+          }
+          return c;
+        };
+        if (n.b == (u32)LitKind::Nat) {
+          const ConstInfo* c = check_lit_const(N.Nat, "no Nat");
+          if (!c->lparams.empty()) nfail("wrong number of universe levels");
+          return const_head(N.Nat, 0);
+        }
+        const ConstInfo* str = check_lit_const(N.String, "no String");
+        if (!str->lparams.empty()) nfail("wrong number of universe levels");
+        check_lit_const(N.Char_ofNat, "no String");
+        check_lit_const(N.String_ofList, "no String");
         return const_head(N.String, 0);
+      }
       case EKind::FVar: return fvar_val(n.a)->n.bty;
       case EKind::Clos: return infer(chk, env, d, expand_closures(e));
       default: break;
